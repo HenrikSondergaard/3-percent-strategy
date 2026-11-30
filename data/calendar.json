@@ -1,12 +1,6 @@
 {
-  "fetched_at": "2026-11-23T06:00:50.343352+00:00",
+  "fetched_at": "2026-11-30T06:00:50.427083+00:00",
   "events": [
-    {
-      "date": "2026-11-18",
-      "type": "FOMC",
-      "label": "FOMC Meeting (November)",
-      "time_utc": "18:00"
-    },
     {
       "date": "2026-12-04",
       "type": "NFP",
