@@ -294,7 +294,7 @@ footer {
 <body>
 
 <!-- Team login gate. The whole app sits behind this; data listeners only start once a
-     user is authenticated (Firestore read rules require auth too). -->
+     user is authenticated (the server refuses to send data without it too). -->
 <div id="loginOverlay">
   <form id="loginForm" class="login-card">
     <h2>3% Strategy</h2>
@@ -384,15 +384,12 @@ footer {
 </div>
 
 <footer>
-  <span>Data: IBKR (live) → Firestore</span>
+  <span>Data: IBKR (live)</span>
   <span id="footerInfo"></span>
 </footer>
 
-<!-- Firebase (compat SDK) + public web config from config.js -->
-<script src="https://www.gstatic.com/firebasejs/10.12.0/firebase-app-compat.js"></script>
-<script src="https://www.gstatic.com/firebasejs/10.12.0/firebase-firestore-compat.js"></script>
-<script src="https://www.gstatic.com/firebasejs/10.12.0/firebase-auth-compat.js"></script>
-<script src="config.js"></script>
+<!-- PocketBase client: sign-in and live data, from the same server as this page -->
+<script src="vendor/pocketbase-0.29.0.umd.js"></script>
 
 <script>
 const $ = id => document.getElementById(id);
@@ -403,12 +400,12 @@ const spotEl = $('spotPrice');
 const footerInfo = $('footerInfo');
 const refreshStatus = $('refreshStatus');
 
-// ── Firebase / Firestore (initialised in the init block below) ──
-let db = null;
+// ── PocketBase (initialised in the init block below) ──
+let pb = null;
 
 // ── Data state ──
 let allExpirations = [];
-let chainUnsub = null;   // active per-chain Firestore listener
+let chainUnsub = null;   // stops the active per-chain live listener
 
 // ── Strategy state ──
 let vixData = null;   // { vix, vix_change_pct }
@@ -418,66 +415,99 @@ let selectedBPS = null;  // { sellK, buyK, entryCredit } — chosen strikes, re-
 let selectedBCS = null;
 let calendarData = null;  // { fetched_at, events: [{date, type, label}] }
 
-// ── Init: VIX + calendar from repo, expirations + chains live from Firestore ──
+// ── Init: VIX + calendar from repo, expirations + chains live from PocketBase ──
 (async () => {
   // Economic calendar still comes from the repo (GitHub Actions -> data/calendar.json)
   try { const cr = await fetch('data/calendar.json'); if (cr.ok) calendarData = await cr.json(); } catch(e) {}
 
-  if (typeof firebase === 'undefined') {
-    $('loginError').textContent = 'Could not load the Firebase SDK (offline?).';
+  if (typeof PocketBase === 'undefined') {
+    $('loginError').textContent = 'Could not load the page properly — try reloading.';
     return;
   }
-  if (typeof firebaseConfig === 'undefined' || firebaseConfig.apiKey === 'REPLACE_ME') {
-    $('loginError').textContent = 'Firebase not configured (config.js).';
-    return;
-  }
-
-  firebase.initializeApp(firebaseConfig);
-  db = firebase.firestore();
-  const auth = firebase.auth();
+  pb = new PocketBase(location.origin);
+  pb.autoCancellation(false);   // the SDK would otherwise drop parallel reads of `live`
 
   // ── Team login gate ──
   const loginForm = $('loginForm'), loginError = $('loginError'), loginBtn = $('loginBtn');
-  loginForm.addEventListener('submit', e => {
+  loginForm.addEventListener('submit', async e => {
     e.preventDefault();
     loginError.textContent = '';
     loginBtn.disabled = true;
-    auth.signInWithEmailAndPassword($('loginEmail').value.trim(), $('loginPass').value)
-      .catch(err => { loginError.textContent = authErrorMsg(err); })
-      .finally(() => { loginBtn.disabled = false; });
-  });
-  $('signoutBtn').addEventListener('click', () => auth.signOut().then(() => location.reload()));
-
-  // onAuthStateChanged decides what the user sees. Data listeners only start once signed
-  // in (Firestore read rules require auth), and only once (startApp guards re-entry).
-  auth.onAuthStateChanged(user => {
-    if (user) {
-      $('loginOverlay').style.display = 'none';
-      $('userBox').style.display = 'flex';
-      $('userEmail').textContent = user.email || '';
-      startApp();
-    } else {
-      $('loginOverlay').style.display = 'flex';
-      $('userBox').style.display = 'none';
+    try {
+      await pb.collection('users').authWithPassword($('loginEmail').value.trim(), $('loginPass').value);
+      showApp();
+    } catch (err) {
+      loginError.textContent = authErrorMsg(err);
+    } finally {
+      loginBtn.disabled = false;
     }
   });
+  $('signoutBtn').addEventListener('click', signOut);
+
+  if (!pb.authStore.isValid) { showLogin(); return; }
+  showApp();
+  // Renew the saved sign-in on every visit. If the server no longer accepts it (account
+  // removed, password changed) go back to the login; a network error just keeps going.
+  pb.collection('users').authRefresh().catch(err => { if (isAuthError(err)) signOut(); });
 })();
 
+function isAuthError(err) { return err && (err.status === 401 || err.status === 403 || err.status === 404); }
+
+function signOut() {
+  pb.authStore.clear();
+  location.reload();
+}
+
+function showLogin() {
+  $('loginOverlay').style.display = 'flex';
+  $('userBox').style.display = 'none';
+}
+
+// Data listeners only start once signed in, and only once (startApp guards re-entry).
+function showApp() {
+  $('loginOverlay').style.display = 'none';
+  $('userBox').style.display = 'flex';
+  $('userEmail').textContent = pb.authStore.record.email || '';
+  startApp();
+}
+
 function authErrorMsg(err) {
-  switch (err && err.code) {
-    case 'auth/invalid-email': return 'Invalid email address.';
-    case 'auth/invalid-credential':
-    case 'auth/wrong-password':
-    case 'auth/user-not-found': return 'Wrong email or password.';
-    case 'auth/too-many-requests': return 'Too many attempts — try again later.';
-    case 'auth/operation-not-allowed':
-    case 'auth/configuration-not-found': return 'Email/password sign-in is not enabled for this project yet.';
-    case 'auth/network-request-failed': return 'Network error — check your connection.';
+  switch (err && err.status) {
+    case 400: return 'Wrong email or password.';
+    case 429: return 'Too many attempts — try again in a minute.';
+    case 0: return 'Network error — check your connection.';
     default: return (err && err.message) || 'Sign-in failed.';
   }
 }
 
-// Subscribe to the live Firestore data. Called once, after the user is authenticated.
+// Follow one live document: calls onData(doc) now and on every change, and onData(null)
+// while it doesn't exist. Returns a function that stops following it.
+//
+// The server doesn't replay what was missed while the connection was down (laptop asleep,
+// Cloudflare closing an idle stream overnight), so we re-read on every (re)connect.
+const followers = new Set();
+function follow(id, onData, onError) {
+  let stopped = false, unsub = null, latest = '';
+  const deliver = rec => {
+    if (stopped || rec.updated < latest) return;    // an older read arriving late
+    latest = rec.updated;
+    onData(rec.data);
+  };
+  const read = () => pb.collection('live').getOne(id).then(deliver, err => {
+    if (stopped) return;
+    if (err.status === 404) onData(null);
+    else if (err.status === 401) signOut();
+    else if (onError) onError(err);
+  });
+  followers.add(read);
+  read();
+  pb.collection('live').subscribe(id, e => {
+    if (e.action === 'delete') { if (!stopped) onData(null); } else deliver(e.record);
+  }).then(u => { unsub = u; if (stopped) u(); }, err => { if (!stopped && onError) onError(err); });
+  return () => { stopped = true; followers.delete(read); if (unsub) unsub(); };
+}
+
+// Subscribe to the live data. Called once, after the user is authenticated.
 let appStarted = false;
 function startApp() {
   if (appStarted) return;
@@ -486,20 +516,22 @@ function startApp() {
   refreshStatus.className = 'refresh-status pending';
   setInterval(updateFreshness, 5000);   // keep the freshness pill counting up between flushes
 
-  // VIX gauge (live) from Firestore.
-  db.collection('meta').doc('vix').onSnapshot(snap => {
-    if (snap.exists) { vixData = snap.data(); if (currentChainData) renderGoNoGo(); }
-  }, () => {});
+  // Fires on every (re)connect of the live stream, including the first one.
+  pb.realtime.subscribe('PB_CONNECT', () => followers.forEach(read => read()));
+
+  // VIX gauge (live).
+  follow('vix', doc => {
+    if (doc) { vixData = doc; if (currentChainData) renderGoNoGo(); }
+  });
 
   // Expirations list (live): refreshes the dropdown whenever the fetch script runs.
-  db.collection('meta').doc('expirations').onSnapshot(snap => {
-    if (!snap.exists) {
-      content.innerHTML = '<div class="error">No data in Firestore yet. Run the IBKR fetch service on your server.</div>';
+  follow('expirations', data => {
+    if (!data) {
+      content.innerHTML = '<div class="error">No data yet. Run the IBKR fetch service on your server.</div>';
       refreshStatus.textContent = 'No data';
       refreshStatus.className = 'refresh-status error';
       return;
     }
-    const data = snap.data();
     const prev = expSel.value;
     allExpirations = data.expirations || [];
     populateExpirations(allExpirations);
@@ -508,7 +540,8 @@ function startApp() {
     goBtn.disabled = false;
     if (!currentChainData) loadChain();  // initial chain load
   }, err => {
-    content.innerHTML = '<div class="error">Firestore error: ' + err.message + '</div>';
+    if (currentChainData) return;   // keep showing what we have; the stream reconnects itself
+    content.innerHTML = '<div class="error">Connection error: ' + err.message + '</div>';
     refreshStatus.textContent = 'Connection error';
     refreshStatus.className = 'refresh-status error';
   });
@@ -584,13 +617,12 @@ function loadChain() {
   // Live listener: the table + strategy auto-update whenever the fetch script
   // writes fresh data for this expiration (no polling, no page reload).
   if (chainUnsub) { chainUnsub(); chainUnsub = null; }
-  chainUnsub = db.collection('chains').doc(exp).onSnapshot(snap => {
+  chainUnsub = follow('chain-' + exp, data => {
     goBtn.disabled = false;
-    if (!snap.exists) {
-      content.innerHTML = '<div class="error">No chain for ' + exp + ' in Firestore yet.</div>';
+    if (!data) {
+      content.innerHTML = '<div class="error">No chain for ' + exp + ' yet.</div>';
       return;
     }
-    const data = snap.data();
     spotEl.textContent = data.spot ? fmtNum(data.spot, 2) : '--';
     currentChainData = data;
     // Smooth the shifting strike band: scanner + summary read this stable union.
@@ -603,6 +635,7 @@ function loadChain() {
     updateFreshness();
   }, err => {
     goBtn.disabled = false;
+    if (currentChainData && currentChainData.expiration === exp) return;
     content.innerHTML = '<div class="error">Error loading chain: ' + err.message + '</div>';
   });
 }
