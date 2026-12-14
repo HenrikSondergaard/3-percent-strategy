@@ -107,8 +107,25 @@ def read_ticker(ticker, right: str) -> tuple[float | None, float | None]:
     return (oi if oi is not None and oi >= 0 else None), (iv or None)
 
 
-def load_cache(path: Path, now: float) -> tuple[dict[int, gex.Contract], float | None]:
-    """(contracts by id, when a sweep last covered the whole chain, or None).
+def hold_walls(doc: dict, held: dict | None, today: str, is_open: bool) -> dict | None:
+    """Keep the walls where they were at the open, and return what to hold on to.
+
+    A wall is always on its own side of spot when computed, so a live one would step aside
+    the moment price reached it and "below the put wall" could never be seen. The walls
+    of the day's first update in market hours therefore stand until the next session.
+    """
+    if not doc["ready"]:
+        return held
+    if held and held["day"] == today:
+        doc.update(call_wall=held["call_wall"], put_wall=held["put_wall"])
+    elif is_open:
+        held = {"day": today, "call_wall": doc["call_wall"], "put_wall": doc["put_wall"]}
+    doc["walls_held"] = bool(held and held["day"] == today)
+    return held
+
+
+def load_cache(path: Path, now: float) -> tuple[dict[int, gex.Contract], float | None, dict | None]:
+    """(contracts by id, when a sweep last covered the whole chain, the day's held walls).
 
     Data covers the chain once a sweep has finished, and for a few days after: each new day only adds
     one far-dated expiry. An older cache is missing too many expirations to rely on.
@@ -119,19 +136,19 @@ def load_cache(path: Path, now: float) -> tuple[dict[int, gex.Contract], float |
         completed = data["completed"]
         if completed and now - completed > CACHE_MAX_AGE:
             completed = None
-        return contracts, completed
+        return contracts, completed, data.get("walls")
     except FileNotFoundError:
-        return {}, None
+        return {}, None, None
     except (ValueError, TypeError, KeyError) as e:
         print(f"  ignoring unreadable cache {path}: {e}", flush=True)
-        return {}, None
+        return {}, None, None
 
 
 def save_cache(path: Path, contracts: dict[int, gex.Contract], completed: float | None,
-               now: float):
+               walls: dict | None, now: float):
     rows = [asdict(c) for c in contracts.values() if c.settle > now]
     tmp = path.with_suffix(".tmp")
-    tmp.write_text(json.dumps({"completed": completed, "contracts": rows}))
+    tmp.write_text(json.dumps({"completed": completed, "walls": walls, "contracts": rows}))
     tmp.replace(path)
 
 
@@ -165,7 +182,7 @@ class Sweeper:
     def __init__(self, ib, cache: Path):
         self.ib = ib
         self.cache = cache
-        self.contracts, self.completed = load_cache(cache, time.time())
+        self.contracts, self.completed, self.walls = load_cache(cache, time.time())
         # Newest session in the cache; `started` is the one this process is sweeping. They
         # differ after a restart, which is what makes an interrupted sweep resume.
         self.session = max((c.session for c in self.contracts.values() if c.session), default=None)
@@ -212,7 +229,7 @@ class Sweeper:
 
     def save(self):
         self.saved = time.time()
-        save_cache(self.cache, self.contracts, self.completed, self.saved)
+        save_cache(self.cache, self.contracts, self.completed, self.walls, self.saved)
 
     def _lookup_step(self, spot: float):
         """Look up listed contracts one expiry at a time (IBKR paces these requests)."""
@@ -337,6 +354,11 @@ def run(db, dry_run: bool = False):
                 published = time.time()
                 doc = build_doc(sweeper.contracts.values(), bool(sweeper.completed), spot,
                                 published, sweeper.session)
+                walls = hold_walls(doc, sweeper.walls, now_ny.strftime("%Y-%m-%d"),
+                                   market_open(now_ny))
+                if walls != sweeper.walls:
+                    sweeper.walls = walls
+                    sweeper.save()              # a restart must not move today's walls
                 print(f"  GEX {describe(doc)}", flush=True)
                 if not dry_run:
                     write_gex(db, doc)

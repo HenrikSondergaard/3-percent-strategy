@@ -59,19 +59,24 @@ GEX = (call OI − put OI) × gamma × 100 × Spot² × 1%
 |---|---|
 | **Net GEX** | Sum over all strikes. Positive: hedging dampens moves. Negative: it amplifies them |
 | **Gamma Flip** | The index level where net GEX turns from negative to positive |
-| **Call Wall** | Strike with the largest positive GEX (resistance) |
-| **Put Wall** | Strike with the most negative GEX (support) |
+| **Call Wall** | Strike at or above spot with the most call GEX (resistance) |
+| **Put Wall** | Strike at or below spot with the most put GEX (support) |
 
 It covers every SPX/SPXW expiration within 45 days and every strike within ±15% of spot,
 not just the weekly chain shown on the page: GEX comes from the whole market's positions,
 and the monthly expirations hold much of the open interest.
 
 - **Open interest** updates once a day, so it's read once per session: from 08:00 ET the
-  service rotates ~80 market-data lines through the ~10k contracts. If that's interrupted
+  service rotates ~80 market-data lines through the 10k+ contracts. If that's interrupted
   it resumes from `gex_cache.json`, using only the ~6 lines the live feed leaves free.
 - **Gamma** is recomputed from each contract's IV every minute against the live index.
   IV is the value read during the sweep, so a large volatility move later in the day makes
   the levels less exact until the next morning.
+- **Walls** are set at the first update after the open and stand for the day, so you can see
+  when price breaks through one. They are placed the way Barchart does it.
+- **Compared with Barchart** (2026-12-14, after the close): same open interest, same walls
+  and the same negative regime. Its gamma flip was 8438 against about 7400 here; theirs
+  uses four expirations and an unpublished method, so expect the flip to differ.
 - **Sign convention:** dealers are assumed long calls and short puts. Open interest
   doesn't show who sold, so treat GEX as an estimate.
 

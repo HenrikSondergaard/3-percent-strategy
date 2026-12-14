@@ -11,8 +11,11 @@ Open interest doesn't reveal who sold what, so this is an assumption, not a meas
 From that we derive the levels the strategy uses:
     net GEX     sum over all strikes. > 0: dealers dampen moves, < 0: they amplify them
     gamma flip  the index level where net GEX changes sign
-    call wall   the strike with the largest positive GEX (resistance)
-    put wall    the strike with the most negative GEX (support)
+    call wall   the strike at or above spot with the most call GEX (resistance)
+    put wall    the strike at or below spot with the most put GEX (support)
+
+The walls look at calls and puts separately rather than at the net. That is how Barchart,
+the reference in the strategy's textbook, places them: on 2026-12-14 both gave 6900/7000.
 
 Gamma is recomputed with Black-Scholes from each contract's IV instead of using IBKR's
 own value, because the flip needs gamma at index levels other than today's spot.
@@ -149,15 +152,14 @@ def compute(contracts, spot: float, now: float, span: float = 0.10, steps: int =
     net_oi = call_oi - put_oi
     profile = [float(np.sum(_dollar_gamma(s, k, iv, t) * net_oi)) for s in levels]
 
-    net = {s: c + p for s, (c, p) in by_strike.items()}
-    call_wall = max(net, key=net.get)
-    put_wall = min(net, key=net.get)
+    calls = {s: c for s, (c, _) in by_strike.items() if s >= spot and c > 0}
+    puts = {s: p for s, (_, p) in by_strike.items() if s <= spot and p < 0}
     lo, hi = spot * (1 - bars), spot * (1 + bars)
     return {
-        "net_gex": round(sum(net.values()) / USD_M, 1),
+        "net_gex": round(sum(c + p for c, p in by_strike.values()) / USD_M, 1),
         "flip": find_flip(levels, profile, spot),
-        "call_wall": call_wall if net[call_wall] > 0 else None,
-        "put_wall": put_wall if net[put_wall] < 0 else None,
+        "call_wall": max(calls, key=calls.get, default=None),
+        "put_wall": min(puts, key=puts.get, default=None),
         "strikes": [{"k": s, "call": round(c / USD_M, 2), "put": round(p / USD_M, 2)}
                     for s, (c, p) in sorted(by_strike.items()) if lo <= s <= hi],
         "profile": [{"s": round(float(s), 1), "g": round(g / USD_M, 1)}

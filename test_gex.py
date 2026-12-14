@@ -70,11 +70,28 @@ def test_signs_and_walls():
     assert by_k[7100]["call"] > 0 and by_k[6900]["put"] < 0
 
 
-def test_walls_ignore_offsetting_open_interest():
-    # Huge but equal call and put OI at one strike (box spreads) is no wall at all.
-    out = gex.compute([contract(7000, "C", 400_000), contract(7000, "P", 400_000),
-                       contract(7100, "C", 5000), contract(6900, "P", 5000)], 7000, NOW)
-    assert out["call_wall"] == 7100 and out["put_wall"] == 6900
+def test_walls_stay_on_their_own_side_of_spot():
+    # As on 2026-12-14: 7000 dominates both calls and puts, with spot just below it.
+    cs = [contract(7000, "C", 400_000), contract(7000, "P", 440_000),
+          contract(7200, "C", 5000), contract(6900, "P", 5000)]
+    below, above = gex.compute(cs, 6985, NOW), gex.compute(cs, 7010, NOW)
+    assert (below["put_wall"], below["call_wall"]) == (6900, 7000)
+    assert (above["put_wall"], above["call_wall"]) == (7000, 7200)
+
+
+def test_walls_are_held_from_the_open():
+    def doc(put, call, ready=True):
+        return {"ready": ready, "put_wall": put, "call_wall": call}
+    day = "2026-12-15"
+    pre = doc(6900, 7000)
+    assert svc.hold_walls(pre, None, day, False) is None and pre["walls_held"] is False
+    assert svc.hold_walls(doc(None, None, ready=False), None, day, True) is None
+    held = svc.hold_walls(doc(6900, 7000), None, day, True)
+    later = doc(6800, 6900)                         # price fell through the put wall
+    assert svc.hold_walls(later, held, day, True) == held
+    assert (later["put_wall"], later["call_wall"], later["walls_held"]) == (6900, 7000, True)
+    tomorrow = doc(6800, 6900)
+    assert svc.hold_walls(tomorrow, held, "2026-12-16", True)["put_wall"] == 6800
 
 
 def test_no_wall_without_gex_on_that_side():
@@ -163,13 +180,13 @@ def test_cache_roundtrip_drops_expired():
     with tempfile.TemporaryDirectory() as d:
         path = Path(d) / "c.json"
         live, dead = contract(7000, "C", 5), contract(7000, "P", 5, settle=NOW - 1)
-        svc.save_cache(path, {live.con_id: live, dead.con_id: dead}, NOW, NOW)
-        assert svc.load_cache(path, NOW + 60) == ({live.con_id: live}, NOW)
+        svc.save_cache(path, {live.con_id: live, dead.con_id: dead}, NOW, {"day": "x"}, NOW)
+        assert svc.load_cache(path, NOW + 60) == ({live.con_id: live}, NOW, {"day": "x"})
         # A cache nobody has completed for days no longer counts as the whole chain.
         assert svc.load_cache(path, NOW + svc.CACHE_MAX_AGE + 1)[1] is None
         path.write_text("{broken")
-        assert svc.load_cache(path, NOW) == ({}, None)
-        assert svc.load_cache(Path(d) / "missing.json", NOW) == ({}, None)
+        assert svc.load_cache(path, NOW) == ({}, None, None)
+        assert svc.load_cache(Path(d) / "missing.json", NOW) == ({}, None, None)
 
 
 # ── Sweeper against a fake gateway ───────────────────────────────────────────
