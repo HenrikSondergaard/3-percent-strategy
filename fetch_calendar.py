@@ -24,6 +24,7 @@ import re
 import sys
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
+from zoneinfo import ZoneInfo
 
 import requests
 from bs4 import BeautifulSoup
@@ -77,10 +78,16 @@ FRED_RELEASES = {
     "NFP": (50, "Employment Situation"),
 }
 
-# Event release times (UTC): CPI and NFP at 8:30 AM ET, FOMC announcement at 2:00 PM ET
-CPI_TIME_UTC = "12:30"
-NFP_TIME_UTC = "12:30"
-FOMC_TIME_UTC = "18:00"
+# Release times in New York. The UTC time depends on US daylight saving at that date.
+NEW_YORK = ZoneInfo("America/New_York")
+RELEASE_TIMES_ET = {"CPI": (8, 30), "NFP": (8, 30), "FOMC": (14, 0)}
+
+
+def release_time_utc(event_type: str, date: datetime) -> str:
+    """'HH:MM' in UTC for a release on `date`, e.g. 13:30 in winter and 12:30 in summer."""
+    hour, minute = RELEASE_TIMES_ET[event_type]
+    local = datetime(date.year, date.month, date.day, hour, minute, tzinfo=NEW_YORK)
+    return local.astimezone(timezone.utc).strftime("%H:%M")
 
 
 def fetch_url(url: str, headers: dict | None = HEADERS) -> str:
@@ -95,7 +102,6 @@ def fetch_url(url: str, headers: dict | None = HEADERS) -> str:
 
 def parse_bls_schedule(html: str, event_type: str) -> list[dict]:
     """Parse BLS schedule HTML page to extract release dates."""
-    t_utc = CPI_TIME_UTC if event_type == "CPI" else NFP_TIME_UTC
     soup = BeautifulSoup(html, "html.parser")
     events = []
     for table in soup.find_all("table"):
@@ -110,7 +116,7 @@ def parse_bls_schedule(html: str, event_type: str) -> list[dict]:
                         "date": parsed.strftime("%Y-%m-%d"),
                         "type": event_type,
                         "label": f"{event_type} ({ref})",
-                        "time_utc": t_utc,
+                        "time_utc": release_time_utc(event_type, parsed),
                     })
     return events
 
@@ -149,7 +155,7 @@ def _release_event(event_type: str, dt: datetime) -> dict:
         "date": dt.strftime("%Y-%m-%d"),
         "type": event_type,
         "label": f"{event_type} ({dt.strftime('%b %Y')})",
-        "time_utc": CPI_TIME_UTC if event_type == "CPI" else NFP_TIME_UTC,
+        "time_utc": release_time_utc(event_type, dt),
     }
 
 
@@ -226,7 +232,7 @@ def parse_fomc_calendar(html: str) -> list[dict]:
             "date": dt.strftime("%Y-%m-%d"),
             "type": "FOMC",
             "label": f"FOMC Meeting ({dt.strftime('%B')})",
-            "time_utc": FOMC_TIME_UTC,
+            "time_utc": release_time_utc("FOMC", dt),
         })
     return events
 

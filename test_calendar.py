@@ -92,6 +92,14 @@ def test_static_fills_only_months_live_lacks():
     assert dates(fc.fill_missing_months(live, static)) == ["2027-01-15", "2027-02-11"]
 
 
+def test_release_times_follow_us_daylight_saving():
+    utc = lambda t, d: fc.release_time_utc(t, datetime.strptime(d, "%Y-%m-%d"))
+    assert utc("NFP", "2027-01-08") == "13:30"       # 8:30 in New York, winter
+    assert utc("CPI", "2026-07-14") == "12:30"       # and summer
+    assert utc("FOMC", "2027-01-27") == "19:00"
+    assert utc("FOMC", "2027-03-17") == "18:00"      # US has switched, Europe has not
+
+
 def _run_main(releases, fomc):
     """Run main() on fake sources against an existing file; return (exit, text)."""
     saved = fc.DATA_DIR, fc.fetch_release_events, fc.fetch_fomc_events
