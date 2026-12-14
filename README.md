@@ -1,37 +1,33 @@
 # 3% Strategy — SPX Options Chain Viewer
 
-Live at [henriksondergaard.github.io/3-percent-strategy](https://henriksondergaard.github.io/3-percent-strategy/)
-
-A static SPX options chain viewer with a weekly credit-spread strategy panel. The
-page is plain HTML/JS served from GitHub Pages and reads its options data **live
-from Cloud Firestore** — no rebuilds, no commits on every refresh.
+A live SPX options chain viewer with a weekly credit-spread strategy panel. One server
+runs all of it: the data feed, the database, the team login and the page.
 
 ## Architecture
 
 ```
-┌─────────────────────────────────────┐      ┌──────────────────┐      ┌───────────────┐
-│  Always-on Ubuntu box                │      │  Cloud Firestore  │      │  GitHub Pages │
-│                                       │ write│  meta/expirations │ read │  index.html   │
-│  Docker: IB Gateway (gnzsnz/…)        │─────▶│  meta/vix         │◀─────│  (live, via   │
-│    ▲ socket :4001                     │      │  chains/<date>    │      │   Firebase    │
-│    │                                   │      │                   │      │   web SDK)    │
-│  systemd: ibkr_to_firebase.py          │      └──────────────────┘      └───────────────┘
-│    (ib_async streaming, flush ~5 s)    │
-└─────────────────────────────────────┘
-
-The economic calendar is still maintained by GitHub Actions and committed to the repo:
-  fetch_calendar.py  -> data/calendar.json  (CPI/FOMC/NFP, weekly)
+┌──────────────────────────── Ubuntu server ─────────────────────────────┐
+│ Docker: IB Gateway      systemd: ibkr_to_firebase.py    Docker: PocketBase │
+│   (gnzsnz/ib-gateway) ──▶ (ib_async streaming,     ──▶  database, login,   │
+│    socket :4001            flush ~5 s)                  live updates, page │
+└────────────────────────────────────────────────────────────┬───────────┘
+                                                  Cloudflare tunnel │
+                                                                    ▼
+                                                        index.html in the browser
 ```
 
-**Why IBKR + Firestore?** The strategy needs **real-time** SPX option quotes and
+[PocketBase](https://pocketbase.io) is one container with an SQLite database. It replaced
+Firebase (Firestore + Authentication); see [Moving off Firebase](#moving-off-firebase) for
+what is left of that. The economic calendar is a file in the repo, updated weekly:
+`fetch_calendar.py -> data/calendar.json` (CPI/FOMC/NFP).
+
+**Why IBKR?** The strategy needs **real-time** SPX option quotes and
 **Greeks (delta, IV)**. Tradier delays SPX *index* data ~15 minutes unless you hold
 the right entitlement, so the feed was migrated to **Interactive Brokers**, which
 delivers real-time data over the TWS API given a funded account, the OPRA option
-subscription and a signed Market Data API Acknowledgement. Decoupling the data fetch
-from the site build keeps refreshes fast (Firestore pushes updates to open pages in
-real time).
+subscription and a signed Market Data API Acknowledgement.
 
-The Firestore schema and write layer live in [`store.py`](store.py); both the IBKR
+The document schema and write layer live in [`store.py`](store.py); both the IBKR
 fetcher and the (kept-as-fallback) Tradier script import it, so the documents are
 identical whichever feed produced them — the frontend never changes.
 
@@ -82,12 +78,13 @@ and the monthly expirations hold much of the open interest.
 ## File structure
 
 ```
-index.html                  Frontend (single file, reads Firestore live)
-config.js                   Firebase web config (public; safe to commit)
-firestore.rules             Firestore security rules (read requires sign-in, no client write)
-store.py                    Shared: canonical options schema + Firestore writes
+index.html                  Frontend (single file, live data from PocketBase)
+vendor/                     PocketBase's browser client (pinned copy from npm)
+pocketbase/                 Container: pinned release, schema + access rules, web server rules
+pb_admin.py                 Set up PocketBase, manage team accounts
+store.py                    Shared: canonical options schema + storage (PocketBase, Firestore)
 ibkr_to_firebase.py         PRIMARY server script: IBKR streaming -> Firestore
-gex_service.py          GEX server script: daily OI sweep + live levels
+gex_service.py              GEX server script: daily OI sweep + live levels
 gex.py                      GEX maths (pure functions)
 gex-fetcher.service         systemd unit for the GEX service
 test_gex.py                 GEX maths + sweep tests
@@ -97,6 +94,7 @@ docker-compose.yml          IB Gateway (headless) via gnzsnz/ib-gateway
 .env.example                Gateway secrets template -> copy to .env
 ibkr-fetcher.service        systemd unit for the fetcher
 ibkr-fetcher.env.example    Fetcher env template -> copy to ibkr-fetcher.env
+test_store.py               Storage tests
 test_schema.py              Schema/transform tests (IBKR output == Tradier output)
 tradier_to_firebase.py      FALLBACK server script: Tradier chains+Greeks -> Firestore
 requirements-tradier.txt    Deps for the Tradier fallback (requests, firebase-admin)
@@ -108,35 +106,43 @@ data/calendar.json          CPI/FOMC/NFP events
 
 ## Team access
 
-The dashboard is private: the page is gated by **Firebase Authentication (email/password)**
-and the Firestore read rules require a signed-in user, so the data can't be read without an
-account — not even directly from the API with the public web config.
+The page shows nothing until you sign in, and PocketBase refuses to send data without a
+valid sign-in. Nobody can register; accounts are managed on the server:
 
-**Add or remove a team member** (no code change or deploy needed):
+```bash
+./venv/bin/python pb_admin.py list
+./venv/bin/python pb_admin.py add someone@example.com        # asks for a password
+./venv/bin/python pb_admin.py password someone@example.com   # change it
+./venv/bin/python pb_admin.py remove someone@example.com
+```
 
-1. Firebase console → **Authentication → Users**.
-2. **Add user** (email + password) to grant access, or delete a user to revoke it.
-3. Share the credentials with that person; they sign in at the live site.
-
-The sign-in method (Email/Password) is enabled under **Authentication → Sign-in method**.
-The matching read rule lives in [`firestore.rules`](firestore.rules) (`allow read: if
-request.auth != null`); deploy rule changes with `firebase deploy --only firestore:rules`.
+Ten sign-in attempts per minute are allowed from one address. PocketBase's admin page
+works only from the server itself: forward the port with
+`ssh -L 8090:127.0.0.1:8090 <server>` (use `PB_PORT` if you changed it), open
+<http://127.0.0.1:8090/_/> and sign in with the admin account in `pocketbase.env`.
 
 ## Setup
 
-### 1. Firebase / Firestore
+### 1. PocketBase
 
-1. Create a Firebase project and enable **Cloud Firestore** (production mode).
-2. Add a **Web app** in Project settings → copy the config object into `config.js`
-   (replace the `REPLACE_ME` placeholders). This config is public and safe to commit.
-3. Deploy the security rules (read requires sign-in, writes only via Admin SDK — see
-   [Team access](#team-access)):
-   ```bash
-   firebase deploy --only firestore:rules
-   ```
-4. Create a **service account** key: Project settings → Service accounts →
-   *Generate new private key*. Save the JSON on the server. **Never commit it** —
-   `.gitignore` already blocks the common filenames.
+```bash
+./venv/bin/pip install -r requirements-ibkr.txt
+./venv/bin/python pb_admin.py setup
+```
+
+This writes `pocketbase.env` (generated secrets, git-ignored), starts the container and
+creates the account the data services write with. Then set in `.env`:
+
+- `SITE_DIR` — the folder with the page. Only the files the page needs are served from it.
+- `PB_PORT` — the local port the Cloudflare tunnel points at (default 8090).
+
+The database is the `pb_data/` folder. Live data refills itself within seconds; the
+accounts are what's worth backing up.
+
+To upgrade, change `PB_VERSION` and `PB_SHA256` in `pocketbase/Dockerfile` and run
+`docker compose up -d --build pocketbase`. Releases are published at
+[ganigeorgiev.com/pocketbase](https://ganigeorgiev.com/pocketbase/pocketbase), no longer
+on GitHub. PocketBase is pre-1.0, so read its changelog first.
 
 ### 2. IBKR market-data prerequisites
 
@@ -264,16 +270,27 @@ backstop if the gateway is down. See `requirements-tradier.txt`; it needs
 `TRADIER_TOKEN` and the live endpoint (note: SPX index data is 15-min delayed without
 a Tradier real-time subscription — the reason for the IBKR migration).
 
-### 7. GitHub Pages + calendar
+## Moving off Firebase
 
-- Enable GitHub Pages: Settings → Pages → Source `main` / root.
-- The calendar workflow (`update-calendar.yml`) runs weekly with no extra setup.
+`store.py` writes to both Firestore and PocketBase while both exist, so either page
+version has live data and the switch can be undone. `STORE_BACKENDS` overrides that.
+
+1. Stop the old static web server, set `SITE_DIR` and `PB_PORT` to take over its folder and
+   port, and run `pb_admin.py setup`. The old page keeps working, now served by PocketBase.
+2. Restart the fetcher: it now writes to both.
+3. `pb_admin.py import` copies the accounts, `pb_admin.py passwords` asks for their
+   passwords and checks each one against Firebase.
+4. Deploy the new `index.html`.
+5. After a few days without trouble: set `STORE_BACKENDS=pocketbase` and delete the
+   Firebase leftovers (`config.js`, `firebase.json`, `firestore.rules`, the `Firestore`
+   class, the import command and the Firebase project itself).
 
 ## Tests
 
 ```bash
 python3 test_schema.py        # or: pytest test_schema.py
 ./venv/bin/python test_gex.py # needs numpy (requirements-ibkr.txt)
+python3 test_store.py
 ```
 
 Pins the Firestore schema and proves the IBKR transform produces byte-for-byte the
@@ -281,13 +298,12 @@ same option dict as the Tradier transform on equal inputs.
 
 ## Local development
 
-```bash
-python3 -m http.server          # then open http://localhost:8000
-```
+Run a throwaway PocketBase that serves your working copy:
 
-With placeholder `config.js` the page loads and shows "Not configured". Once
-`config.js` has a real Firebase config and Firestore has data, the chain appears
-and updates live.
+```bash
+PB_PORT=18090 SITE_DIR=$PWD python3 pb_admin.py setup
+PB_PORT=18090 python3 pb_admin.py add me@example.com
+```
 
 ## License
 

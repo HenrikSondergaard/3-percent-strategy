@@ -1,4 +1,5 @@
-# IB Gateway, headless, for the IBKR -> Firestore fetcher.
+# Everything that runs in Docker: IB Gateway (market data in) and PocketBase (database
+# and web server out).
 #
 # The gnzsnz/ib-gateway image bundles IB Gateway + IBC + Xvfb and handles the daily
 # auto-restart and the 2FA timeout flow that the TWS API otherwise makes painful.
@@ -41,3 +42,18 @@ services:
       - "127.0.0.1:5900:5900"   # VNC — for first login / troubleshooting only
     volumes:
       - ./tws_settings:/home/ibgateway/tws_settings   # persists TWS/IBC settings (jts.ini etc.)
+
+  # Database, live updates, team login and the page itself (replaces Firebase).
+  # First time: python3 pb_admin.py setup  (writes pocketbase.env), then up -d --build.
+  pocketbase:
+    build: ./pocketbase
+    restart: unless-stopped
+    user: "${PB_UID:-1000}:${PB_GID:-1000}"
+    env_file:
+      - path: pocketbase.env
+        required: false       # a missing file must not break commands for ib-gateway
+    ports:
+      - "127.0.0.1:${PB_PORT:-8090}:8090"         # localhost only; Cloudflare tunnel in front
+    volumes:
+      - ./pb_data:/pb/pb_data                     # the database: back this up
+      - ${SITE_DIR:-./pocketbase/placeholder}:/site:ro

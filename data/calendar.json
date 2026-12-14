@@ -1,35 +1,77 @@
 {
-  "fetched_at": "2026-12-14T06:00:09.659394+00:00",
+  "fetched_at": "2026-12-14T21:32:14.379866+00:00",
   "events": [
     {
-      "date": "2026-12-08",
+      "date": "2026-12-09",
       "type": "FOMC",
       "label": "FOMC Meeting (December)",
-      "time_utc": "18:00"
+      "time_utc": "19:00"
     },
     {
       "date": "2026-12-10",
       "type": "CPI",
       "label": "CPI (Dec 2026)",
-      "time_utc": "12:30"
+      "time_utc": "13:30"
     },
     {
-      "date": "2027-01-25",
+      "date": "2027-01-08",
+      "type": "NFP",
+      "label": "NFP (Jan 2027)",
+      "time_utc": "13:30"
+    },
+    {
+      "date": "2027-01-13",
+      "type": "CPI",
+      "label": "CPI (Jan 2027)",
+      "time_utc": "13:30"
+    },
+    {
+      "date": "2027-01-27",
       "type": "FOMC",
       "label": "FOMC Meeting (January)",
-      "time_utc": "18:00"
+      "time_utc": "19:00"
     },
     {
-      "date": "2027-01-26",
-      "type": "FOMC",
-      "label": "FOMC Meeting (January)",
-      "time_utc": "18:00"
+      "date": "2027-02-05",
+      "type": "NFP",
+      "label": "NFP (Feb 2027)",
+      "time_utc": "13:30"
     },
     {
-      "date": "2027-03-16",
+      "date": "2027-02-11",
+      "type": "CPI",
+      "label": "CPI (Feb 2027)",
+      "time_utc": "13:30"
+    },
+    {
+      "date": "2027-03-05",
+      "type": "NFP",
+      "label": "NFP (Mar 2027)",
+      "time_utc": "13:30"
+    },
+    {
+      "date": "2027-03-10",
+      "type": "CPI",
+      "label": "CPI (Mar 2027)",
+      "time_utc": "13:30"
+    },
+    {
+      "date": "2027-03-17",
       "type": "FOMC",
       "label": "FOMC Meeting (March)",
       "time_utc": "18:00"
+    },
+    {
+      "date": "2027-04-02",
+      "type": "NFP",
+      "label": "NFP (Apr 2027)",
+      "time_utc": "12:30"
+    },
+    {
+      "date": "2027-04-13",
+      "type": "CPI",
+      "label": "CPI (Apr 2027)",
+      "time_utc": "12:30"
     }
   ]
 }

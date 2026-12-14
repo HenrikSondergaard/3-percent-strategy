@@ -53,7 +53,7 @@ from store import (
     approx_spot,
     build_chain_doc,
     cleanup_stale,
-    init_firestore,
+    init_store,
     itm_flag,
     now_iso,
     option_dict,
@@ -525,7 +525,7 @@ def main():
     args = ap.parse_args()
 
     _require_ib_async()
-    db = init_firestore()
+    db = init_store()
     fetcher = Fetcher(db)
     try:
         fetcher.run(once=args.once)
