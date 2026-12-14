@@ -43,7 +43,7 @@ from store import (
     approx_spot,
     build_chain_doc,
     cleanup_stale,
-    init_firestore,
+    init_store,
     itm_flag,
     now_iso,
     option_dict,
@@ -212,7 +212,7 @@ def main():
         print("Market closed — skipping run.")
         return
 
-    db = init_firestore()
+    db = init_store()
 
     # VIX gauge (cheap single quote) -> meta/vix
     vix = get_vix()
