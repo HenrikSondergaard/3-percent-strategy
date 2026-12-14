@@ -1,13 +1,16 @@
 #!/usr/bin/env python3
 """Fetch upcoming economic event dates (CPI, NFP, FOMC) from public sources.
 
-Scrapes:
-  - BLS schedule pages for CPI and Employment Situation (NFP) release dates
-  - Federal Reserve FOMC calendar page for meeting dates
+Sources:
+  - CPI and Employment Situation (NFP): the BLS schedule pages. BLS answers 403
+    to scripts (Akamai bot detection), so the same dates are also read from the
+    St. Louis Fed's FRED release calendar. FRED loads a new year's dates late, so
+    months the live sources lack are filled from the official dates below.
+  - FOMC: the Federal Reserve's FOMC calendar page.
 
-If BLS blocks the request (Akamai bot detection), falls back to a hardcoded
-schedule derived from published BLS dates. The static data covers through
-end of 2026 and should be updated every 6 months.
+If any event type ends up with no upcoming date, nothing is written and the
+script exits 1: the page reads a missing date as "no event", so a thinner file
+is worse than last week's file.
 
 Outputs:
     data/calendar.json  -  list of upcoming events with dates and types
@@ -21,6 +24,7 @@ import re
 import sys
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
+from zoneinfo import ZoneInfo
 
 import requests
 from bs4 import BeautifulSoup
@@ -37,26 +41,59 @@ HEADERS = {
     "Accept-Language": "en-US,en;q=0.5",
 }
 
-# ── Static fallback: actual BLS published release dates ──────────────
-# Source: https://www.bls.gov/schedule/news_release/cpi.htm
-# Source: https://www.bls.gov/schedule/news_release/empsit.htm
-# Update every 6 months.
-STATIC_CPI = [
-    "2026-01-13", "2026-02-13", "2026-03-11", "2026-04-10",
-    "2026-05-12", "2026-06-10", "2026-07-14", "2026-08-12",
-    "2026-09-11", "2026-10-14", "2026-11-10", "2026-12-10",
-]
-STATIC_NFP = [
-    "2026-01-09", "2026-02-11", "2026-03-06", "2026-04-03",
-    "2026-05-08", "2026-06-05", "2026-07-02", "2026-08-07",
-    "2026-09-04", "2026-10-02", "2026-11-06", "2026-12-04",
-]
+# ── Official release dates, for months the live sources don't list ────
+# Source: OMB "Schedule of Release Dates for Principal Federal Economic
+# Indicators" (the PDF for year N+1 comes out each autumn), which carries the
+# BLS dates also shown on https://www.bls.gov/schedule/
+#   2027: https://www.whitehouse.gov/wp-content/uploads/2026/10/FY2027-PFEI.pdf
+# Add the next year every autumn.
+STATIC_DATES = {
+    "CPI": [
+        "2026-01-13", "2026-02-13", "2026-03-11", "2026-04-10",
+        "2026-05-12", "2026-06-10", "2026-07-14", "2026-08-12",
+        "2026-09-11", "2026-10-14", "2026-11-10", "2026-12-10",
+        "2027-01-13", "2027-02-11", "2027-03-10", "2027-04-13",
+        "2027-05-12", "2027-06-10", "2027-07-14", "2027-08-11",
+        "2027-09-14", "2027-10-14", "2027-11-10", "2027-12-10",
+    ],
+    "NFP": [
+        "2026-01-09", "2026-02-11", "2026-03-06", "2026-04-03",
+        "2026-05-08", "2026-06-05", "2026-07-02", "2026-08-07",
+        "2026-09-04", "2026-10-02", "2026-11-06", "2026-12-04",
+        "2027-01-08", "2027-02-05", "2027-03-05", "2027-04-02",
+        "2027-05-07", "2027-06-04", "2027-07-02", "2027-08-06",
+        "2027-09-03", "2027-10-08", "2027-11-05", "2027-12-03",
+    ],
+}
+
+EVENT_TYPES = ("CPI", "NFP", "FOMC")
+
+BLS_URLS = {
+    "CPI": "https://www.bls.gov/schedule/news_release/cpi.htm",
+    "NFP": "https://www.bls.gov/schedule/news_release/empsit.htm",
+}
+# FRED release id and the name FRED gives that release
+FRED_RELEASES = {
+    "CPI": (10, "Consumer Price Index"),
+    "NFP": (50, "Employment Situation"),
+}
+
+# Release times in New York. The UTC time depends on US daylight saving at that date.
+NEW_YORK = ZoneInfo("America/New_York")
+RELEASE_TIMES_ET = {"CPI": (8, 30), "NFP": (8, 30), "FOMC": (14, 0)}
 
 
-def fetch_url(url: str) -> str:
+def release_time_utc(event_type: str, date: datetime) -> str:
+    """'HH:MM' in UTC for a release on `date`, e.g. 13:30 in winter and 12:30 in summer."""
+    hour, minute = RELEASE_TIMES_ET[event_type]
+    local = datetime(date.year, date.month, date.day, hour, minute, tzinfo=NEW_YORK)
+    return local.astimezone(timezone.utc).strftime("%H:%M")
+
+
+def fetch_url(url: str, headers: dict | None = HEADERS) -> str:
     """Fetch a URL and return the response text."""
     print(f"  Fetching {url}")
-    r = requests.get(url, headers=HEADERS, timeout=30)
+    r = requests.get(url, headers=headers, timeout=30)
     r.raise_for_status()
     return r.text
 
@@ -65,7 +102,6 @@ def fetch_url(url: str) -> str:
 
 def parse_bls_schedule(html: str, event_type: str) -> list[dict]:
     """Parse BLS schedule HTML page to extract release dates."""
-    t_utc = CPI_TIME_UTC if event_type == "CPI" else NFP_TIME_UTC
     soup = BeautifulSoup(html, "html.parser")
     events = []
     for table in soup.find_all("table"):
@@ -80,14 +116,14 @@ def parse_bls_schedule(html: str, event_type: str) -> list[dict]:
                         "date": parsed.strftime("%Y-%m-%d"),
                         "type": event_type,
                         "label": f"{event_type} ({ref})",
-                        "time_utc": t_utc,
+                        "time_utc": release_time_utc(event_type, parsed),
                     })
     return events
 
 
 def _parse_bls_date(text: str) -> datetime | None:
     """Parse BLS date formats like 'Jun. 10, 2026'."""
-    text = text.strip().rstrip(".")
+    text = text.strip().replace(".", "").replace("Sept ", "Sep ")
     for fmt in ("%b %d, %Y", "%B %d, %Y"):
         try:
             return datetime.strptime(text, fmt)
@@ -96,109 +132,108 @@ def _parse_bls_date(text: str) -> datetime | None:
     return None
 
 
-def fetch_bls_events() -> list[dict]:
-    """Try to scrape BLS. Returns empty list if blocked."""
+# ── FRED release calendar (mirrors the BLS dates) ────────────────────
+
+def parse_fred_calendar(html: str, event_type: str) -> list[dict]:
+    """Parse FRED's release calendar: a date row, then the releases on that date."""
+    release = FRED_RELEASES[event_type][1]
     events = []
-    urls = [
-        ("https://www.bls.gov/schedule/news_release/cpi.htm", "CPI"),
-        ("https://www.bls.gov/schedule/news_release/empsit.htm", "NFP"),
-    ]
-    for url, etype in urls:
+    current = None
+    for row in BeautifulSoup(html, "html.parser").find_all("tr"):
+        text = row.get_text(" ", strip=True)
+        m = re.match(r"(?:Mon|Tues|Wednes|Thurs|Fri|Satur|Sun)day (\w+ \d{1,2}, \d{4})", text)
+        if m:
+            current = datetime.strptime(m.group(1), "%B %d, %Y")
+        elif current and any(a.get_text(strip=True) == release for a in row.find_all("a")):
+            events.append(_release_event(event_type, current))
+            current = None
+    return events
+
+
+def _release_event(event_type: str, dt: datetime) -> dict:
+    return {
+        "date": dt.strftime("%Y-%m-%d"),
+        "type": event_type,
+        "label": f"{event_type} ({dt.strftime('%b %Y')})",
+        "time_utc": release_time_utc(event_type, dt),
+    }
+
+
+def static_events(event_type: str) -> list[dict]:
+    """Return events from the hardcoded official dates."""
+    return [_release_event(event_type, datetime.strptime(d, "%Y-%m-%d"))
+            for d in STATIC_DATES[event_type]]
+
+
+def fill_missing_months(live: list[dict], static: list[dict]) -> list[dict]:
+    """Live dates win (they carry reschedules); static covers months they lack."""
+    months = {e["date"][:7] for e in live}
+    return live + [e for e in static if e["date"][:7] not in months]
+
+
+def fetch_release_events(event_type: str) -> list[dict]:
+    """CPI or NFP dates: BLS, else FRED, plus static dates for uncovered months."""
+    today = datetime.now(timezone.utc).date()
+    rid = FRED_RELEASES[event_type][0]
+    fred_url = (
+        f"https://fred.stlouisfed.org/releases/calendar?rid={rid}"
+        f"&vs={today - timedelta(days=31)}&ve={today + timedelta(days=365)}"
+    )
+    live: list[dict] = []
+    for name, url, headers, parse in (
+        ("BLS", BLS_URLS[event_type], HEADERS, parse_bls_schedule),
+        # FRED hangs on the browser User-Agent but answers requests' own
+        ("FRED", fred_url, None, parse_fred_calendar),
+    ):
         try:
-            html = fetch_url(url)
-            found = parse_bls_schedule(html, etype)
-            print(f"  Found {len(found)} {etype} dates from BLS")
-            events.extend(found)
+            live = parse(fetch_url(url, headers), event_type)
+            print(f"  Found {len(live)} {event_type} dates from {name}")
         except Exception as e:
-            print(f"  BLS scrape failed for {etype}: {e}")
-    return events
-
-
-# ── Static fallback ──────────────────────────────────────────────────
-
-# Event release times (UTC): CPI and NFP at 8:30 AM ET, FOMC announcement at 2:00 PM ET
-CPI_TIME_UTC = "12:30"
-NFP_TIME_UTC = "12:30"
-FOMC_TIME_UTC = "18:00"
-
-
-def static_events() -> list[dict]:
-    """Return events from hardcoded BLS dates."""
-    events = []
-    for d in STATIC_CPI:
-        dt = datetime.strptime(d, "%Y-%m-%d")
-        ref = dt.replace(day=1).strftime("%b %Y")
-        events.append({"date": d, "type": "CPI", "label": f"CPI ({ref})", "time_utc": CPI_TIME_UTC})
-    for d in STATIC_NFP:
-        dt = datetime.strptime(d, "%Y-%m-%d")
-        ref = dt.replace(day=1).strftime("%b %Y")
-        events.append({"date": d, "type": "NFP", "label": f"NFP ({ref})", "time_utc": NFP_TIME_UTC})
-    return events
+            print(f"  {name} scrape failed for {event_type}: {e}")
+        if live:
+            break
+    return fill_missing_months(live, static_events(event_type))
 
 
 # ── FOMC scraping ────────────────────────────────────────────────────
 
 def parse_fomc_calendar(html: str) -> list[dict]:
-    """Parse the FOMC calendar page for meeting dates."""
+    """Parse the FOMC calendar page. Each event is dated on the meeting's last
+    day, when the decision is announced."""
     soup = BeautifulSoup(html, "html.parser")
     events = []
-    current_year = None
-
-    for panel in soup.find_all("div", class_="panel"):
-        heading = panel.find("h5") or panel.find("div", class_="panel-heading")
-        if heading:
-            m = re.search(r"\d{4}", heading.get_text())
-            if m:
-                current_year = int(m.group())
-        if not current_year:
+    year = None
+    # Walk headings and meeting rows in document order. The page's divs are not
+    # balanced, so a year's panel can't be trusted to contain only its own rows.
+    for el in soup.select(".panel-heading, .fomc-meeting"):
+        if "panel-heading" in el["class"]:
+            m = re.search(r"(\d{4}) FOMC Meetings", el.get_text())
+            year = int(m.group(1)) if m else None
             continue
-
-        body = panel.find("div", class_="panel-body")
-        if not body:
+        month_el = el.select_one(".fomc-meeting__month")
+        date_el = el.select_one(".fomc-meeting__date")
+        if not (year and month_el and date_el):
             continue
-
-        for item in body.find_all("div", class_="row"):
-            text = item.get_text(strip=True)
-            match = re.search(
-                r"(January|February|March|April|May|June|July|August|"
-                r"September|October|November|December)\s+(\d{1,2})"
-                r"(?:\s*[-/]\s*\d{1,2})?",
-                text,
-            )
-            if match and current_year:
-                month_str, day = match.group(1), int(match.group(2))
-                try:
-                    dt = datetime.strptime(f"{month_str} {day} {current_year}", "%B %d %Y")
-                    events.append({
-                        "date": dt.strftime("%Y-%m-%d"),
-                        "type": "FOMC",
-                        "label": f"FOMC Meeting ({month_str})",
-                        "time_utc": FOMC_TIME_UTC,
-                    })
-                except ValueError:
-                    pass
-
-    # Fallback: regex on full text if structured parse finds nothing
-    if not events:
-        full_text = soup.get_text()
-        for ym in re.finditer(r"(\d{4})\s+FOMC\s+Meetings?", full_text):
-            yr = int(ym.group(1))
-            block = full_text[ym.end():ym.end() + 2000]
-            for mm in re.finditer(
-                r"(January|February|March|April|May|June|July|August|"
-                r"September|October|November|December)\s+(\d{1,2})",
-                block,
-            ):
-                try:
-                    dt = datetime.strptime(f"{mm.group(1)} {int(mm.group(2))} {yr}", "%B %d %Y")
-                    events.append({
-                        "date": dt.strftime("%Y-%m-%d"),
-                        "type": "FOMC",
-                        "label": f"FOMC Meeting ({mm.group(1)})",
-                        "time_utc": FOMC_TIME_UTC,
-                    })
-                except ValueError:
-                    pass
+        # "27-28", "16-17*"; anything else ("22 (notation vote)") is not a meeting
+        days = re.fullmatch(r"(\d{1,2})(?:-(\d{1,2}))?\*?", date_el.get_text(strip=True))
+        if not days:
+            continue
+        first, last = int(days.group(1)), int(days.group(2) or days.group(1))
+        # "January", or "Apr/May" for a meeting that crosses into the next month
+        months = month_el.get_text(strip=True).split("/")
+        try:
+            month = datetime.strptime(months[-1][:3], "%b").month
+            if last < first and len(months) == 1:
+                month += 1
+            dt = datetime(year, month, last)
+        except ValueError:
+            continue
+        events.append({
+            "date": dt.strftime("%Y-%m-%d"),
+            "type": "FOMC",
+            "label": f"FOMC Meeting ({dt.strftime('%B')})",
+            "time_utc": release_time_utc("FOMC", dt),
+        })
     return events
 
 
@@ -223,19 +258,18 @@ def filter_upcoming(events: list[dict], days_ahead: int = 120, days_back: int = 
     return [e for e in events if start <= e["date"] <= cutoff]
 
 
+def types_without_upcoming(events: list[dict]) -> list[str]:
+    """Event types with no date from today on."""
+    today = datetime.now(timezone.utc).strftime("%Y-%m-%d")
+    have = {e["type"] for e in events if e["date"] >= today}
+    return [t for t in EVENT_TYPES if t not in have]
+
+
 def main():
     DATA_DIR.mkdir(exist_ok=True)
     all_events: list[dict] = []
-
-    # 1. Try BLS scraping, fall back to static
-    bls = fetch_bls_events()
-    if bls:
-        all_events.extend(bls)
-    else:
-        print("  Using static BLS fallback dates")
-        all_events.extend(static_events())
-
-    # 2. FOMC from the Fed
+    for event_type in ("CPI", "NFP"):
+        all_events.extend(fetch_release_events(event_type))
     all_events.extend(fetch_fomc_events())
 
     # Filter, sort, deduplicate
@@ -248,6 +282,11 @@ def main():
         if key not in seen:
             seen.add(key)
             unique.append(e)
+
+    missing = types_without_upcoming(unique)
+    if missing:
+        sys.exit(f"ERROR: no upcoming dates for {', '.join(missing)}; "
+                 f"keeping the existing calendar.json")
 
     calendar_data = {
         "fetched_at": datetime.now(timezone.utc).isoformat(),
