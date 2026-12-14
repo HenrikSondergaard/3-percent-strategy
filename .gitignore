@@ -14,3 +14,7 @@ firebase-credentials*.json
 
 # IB Gateway (Docker) persisted settings / session
 tws_settings/
+
+# GEX sweep cache (gex_service.py)
+gex_cache.json
+gex_cache.tmp

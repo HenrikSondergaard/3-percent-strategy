@@ -8,6 +8,8 @@ therefore never needs to know which feed produced the data.
 Firestore layout (read by index.html):
     meta/expirations    -> { expirations: [...], fetched_at }
     meta/vix            -> { vix, vix_change_pct, fetched_at }
+    meta/gex            -> { fetched_at, spot, ready, net_gex, flip, call_wall, put_wall,
+                             strikes: [...], profile: [...], ... } (gex_service.py)
     chains/<YYYY-MM-DD> -> { spot, expiration, ttm, fetched_at, rows: [...] }
 
 Each row:  { strike, call: <opt|null>, put: <opt|null> }
@@ -138,6 +140,10 @@ def write_expirations(db, expirations: list[str]):
 
 def write_vix(db, vix: dict):
     db.collection("meta").document("vix").set(vix)
+
+
+def write_gex(db, doc: dict):
+    db.collection("meta").document("gex").set(doc)
 
 
 def cleanup_stale(db, keep: set[str]):
