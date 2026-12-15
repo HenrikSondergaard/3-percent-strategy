@@ -201,6 +201,24 @@ footer {
 .scan-tbl tr.secondary td { background: rgba(88,166,255,0.06); }
 /* WEM line — the WEM± band edge each table is anchored on */
 .scan-tbl tr.wem-line td { background: rgba(210,153,34,0.18); border-top: 1px solid #d29922; border-bottom: 1px solid #d29922; }
+/* GEX wall — the strike dealers' gamma is concentrated at (from the GEX card) */
+.scan-tbl tr.wall-line td { background: rgba(163,113,247,0.16); border-top: 1px solid #a371f7; border-bottom: 1px solid #a371f7; }
+.scan-key { font-weight: 400; color: #8b949e; text-transform: none; letter-spacing: 0; margin-left: 8px; }
+.scan-key .k { display: inline-block; width: 10px; height: 10px; border-radius: 2px; vertical-align: -1px; margin: 0 3px 0 8px; }
+/* ── GEX card ── */
+.gex-stats { display: flex; flex-wrap: wrap; gap: 8px 28px; margin-bottom: 8px; }
+.gex-stat .gl { font-size: 10px; color: #8b949e; text-transform: uppercase; letter-spacing: 0.4px; }
+.gex-stat .gv { font-size: 15px; font-weight: 700; color: #e6edf3; font-family: 'SF Mono', 'Fira Code', monospace; }
+.gex-stat .gs { font-size: 11px; color: #8b949e; }
+.gex-stat.neg .gv { color: #f85149; }
+.gex-stat.pos .gv { color: #3fb950; }
+.gex-note { font-size: 11px; color: #8b949e; margin-top: 4px; }
+.gex-note.warn { color: #d29922; }
+.gex-chart-wrap { overflow-x: auto; }
+.gex-chart { width: 100%; min-width: 760px; height: auto; display: block; }
+.gex-chart text { font-family: 'SF Mono', 'Fira Code', monospace; font-size: 10px; fill: #8b949e; }
+.gex-legend { display: flex; flex-wrap: wrap; gap: 4px 16px; font-size: 11px; color: #8b949e; margin-top: 4px; }
+.gex-legend .sw { display: inline-block; width: 12px; height: 3px; vertical-align: middle; margin-right: 5px; }
 .summary-block {
   background: #0d1117; border: 1px solid #30363d; border-radius: 6px;
   padding: 12px 16px; font-family: 'SF Mono', 'Fira Code', monospace;
@@ -358,6 +376,12 @@ footer {
       <div id="wemContent"><span style="color:#484f58">Loading...</span></div>
     </div>
 
+    <!-- GEX -->
+    <div class="strat-card full-width" id="gexCard">
+      <h3>Gamma Exposure (GEX) <span style="font-weight:400;color:#8b949e;text-transform:none;letter-spacing:0"> — how much dealers must hedge per 1% SPX move</span></h3>
+      <div id="gexContent"><span style="color:#484f58">Loading...</span></div>
+    </div>
+
     <!-- Spread Scanner -->
     <div class="strat-card full-width" id="scannerCard">
       <h3>Credit Spread Scanner ($10-wide) <span style="font-weight:400;color:#8b949e"> — click a row to select for Iron Condor</span> <span id="staleNote" style="display:none;font-weight:600;color:#d29922;margin-left:8px">⚠ After-hours data — bids/asks may be stale</span></h3>
@@ -414,6 +438,7 @@ let lastFetchedMs = null;  // ms of the latest chain fetched_at — drives the f
 let selectedBPS = null;  // { sellK, buyK, entryCredit } — chosen strikes, re-derived live
 let selectedBCS = null;
 let calendarData = null;  // { fetched_at, events: [{date, type, label}] }
+let gexData = null;       // the `gex` document from gex_service.py (null until it exists)
 
 // ── Init: VIX + calendar from repo, expirations + chains live from PocketBase ──
 (async () => {
@@ -522,6 +547,13 @@ function startApp() {
   // VIX gauge (live).
   follow('vix', doc => {
     if (doc) { vixData = doc; if (currentChainData) renderGoNoGo(); }
+  });
+
+  // GEX levels (live, about once a minute in market hours; null until the service runs).
+  follow('gex', doc => {
+    gexData = doc;
+    renderGex();
+    if (currentChainData) { renderGoNoGo(); renderScanner(currentChainData); renderSummary(); }
   });
 
   // Expirations list (live): refreshes the dropdown whenever the fetch script runs.
@@ -720,7 +752,7 @@ function updateFreshness() {
   const sn = $('staleNote');
   if (lastFetchedMs == null) return;                   // nothing received yet
   const age = Date.now() - lastFetchedMs;
-  const tsLast = new Date(lastFetchedMs).toLocaleTimeString();
+  const tsLast = fmtClock(lastFetchedMs);
   if (age < FRESH_MS) {
     refreshStatus.textContent = '● Live · ' + tsLast;
     refreshStatus.className = 'refresh-status ok';
@@ -742,13 +774,13 @@ function updateDataTimestamp(chainData) {
   const el = $('dataTimestamp');
   const parts = [];
   if (chainData && chainData.fetched_at) {
-    parts.push('Chain data: ' + new Date(chainData.fetched_at).toLocaleString());
+    parts.push('Chain data: ' + fmtDateTime(chainData.fetched_at));
   }
   if (vixData && vixData.fetched_at) {
-    parts.push('VIX: ' + new Date(vixData.fetched_at).toLocaleString());
+    parts.push('VIX: ' + fmtDateTime(vixData.fetched_at));
   }
   if (calendarData && calendarData.fetched_at) {
-    parts.push('Calendar: ' + new Date(calendarData.fetched_at).toLocaleString());
+    parts.push('Calendar: ' + fmtDateTime(calendarData.fetched_at));
   }
   if (parts.length) {
     el.textContent = parts.join('  \u2502  ');
@@ -759,6 +791,7 @@ function renderStrategy(data) {
   updateDataTimestamp(data);
   renderGoNoGo();
   renderWEM(data);
+  renderGex();
   renderScanner(data);
   renderSummary();
 }
@@ -786,7 +819,7 @@ function fmtEventTime(ev) {
   const d = new Date(dateStr + 'T00:00:00Z');
   d.setUTCHours(h, m, 0, 0);
   const formatted = d.toLocaleString('en-GB', {
-    timeZone: 'Europe/Copenhagen',
+    timeZone: TZ,
     day: 'numeric', month: 'short',
     hour: '2-digit', minute: '2-digit',
     hour12: false
@@ -821,6 +854,8 @@ function renderGoNoGo() {
   } else {
     rows.push({ cls: 'red', icon: '!', label: 'DTE: ' + dte, detail: 'Too short' });
   }
+  // GEX: where spot stands against the Gamma Flip and the Put Wall
+  rows.push(gexCheck(currentChainData.spot));
   // Economic events — always show all 3 types (CPI, FOMC, NFP)
   const weekEvents = getWeekEvents(exp);
   const types = ['CPI', 'FOMC', 'NFP'];
@@ -925,6 +960,173 @@ function wemRow(label, value, tooltip) {
 // label above the value so the long calculation gets the full width and can wrap.
 function wemCalcRow(label, value) {
   return '<div class="wem-row wem-calc"><span class="wl">'+label+'</span><span class="wv">'+value+'</span></div>';
+}
+
+// ── GEX ───────────────────────────────────────────────────────────────────────
+// Levels come from gex_service.py (open interest × gamma over every expiration within
+// `days`), dealers assumed long calls / short puts. Book rules used here:
+//   above the Gamma Flip → positive gamma, dealers dampen moves (good for credit spreads)
+//   below it             → negative gamma, dealers amplify moves
+//   below the flip AND the Put Wall → the most dangerous place to be short puts
+//   short strikes belong outside the walls.
+const FLIP_MARGIN = 0.0025;        // "safely above" the flip: at least 0.25% over it
+const GEX_STALE_MS = 5 * 60000;    // the service publishes every minute in market hours
+
+function gexReady() { return !!(gexData && gexData.ready); }
+function gexSpot() { return (currentChainData && currentChainData.spot) || (gexData && gexData.spot) || null; }
+
+function fmtUsdM(v) {   // $ millions → "−$73.2B" / "+$850M"
+  if (v == null) return '-';
+  const sign = v < 0 ? '−' : '+', a = Math.abs(v);
+  return sign + '$' + (a >= 1000 ? fmtNum(a / 1000, 1) + 'B' : fmtNum(a, 0) + 'M');
+}
+function fmtPctFrom(level, spot) {
+  const p = (level / spot - 1) * 100;
+  return (p < 0 ? '−' : '+') + fmtNum(Math.abs(p), 1) + '%';
+}
+
+// Where price stands against the flip and the Put Wall → one Go/No-Go row.
+function gexCheck(spot) {
+  if (!gexData) return { cls: 'yellow', icon: '?', label: 'GEX unknown', detail: 'No GEX data — the GEX service is not running' };
+  if (!gexData.ready) return { cls: 'yellow', icon: '?', label: 'GEX not ready', detail: 'Still reading open interest (' + Math.round((gexData.coverage || 0) * 100) + '%)' };
+  const g = gexData, pw = g.put_wall, flip = g.flip;
+  const belowWall = pw != null && spot < pw;
+  if (flip == null) {   // no crossing within ±10%: the whole neighbourhood has one sign
+    if (g.net_gex >= 0) return { cls: 'green', icon: '✓', label: 'Positive gamma', detail: 'No Gamma Flip within ±10% — dealers dampen moves' };
+    return belowWall
+      ? { cls: 'red', icon: '!', label: 'Negative gamma, below Put Wall', detail: 'Below Put Wall ' + fmtNum(pw, 0) + ' — dealers sell into the drop' }
+      : { cls: 'yellow', icon: '~', label: 'Negative gamma', detail: 'No Gamma Flip within ±10% — expect bigger moves' };
+  }
+  const flipTxt = 'flip ' + fmtNum(flip, 0) + ' (' + fmtPctFrom(flip, spot) + ')';
+  if (spot >= flip * (1 + FLIP_MARGIN)) return { cls: 'green', icon: '✓', label: 'Above Gamma Flip', detail: 'Positive gamma — ' + flipTxt };
+  if (spot >= flip) return { cls: 'yellow', icon: '~', label: 'At Gamma Flip', detail: 'Within 0.25% — regime can turn; ' + flipTxt };
+  if (belowWall) return { cls: 'red', icon: '!', label: 'Below Gamma Flip and Put Wall', detail: 'Most dangerous zone — ' + flipTxt + ', Put Wall ' + fmtNum(pw, 0) };
+  return { cls: 'yellow', icon: '~', label: 'Below Gamma Flip', detail: 'Negative gamma, bigger moves — ' + flipTxt };
+}
+
+// Spread short strikes against the walls: inside = between the wall and spot.
+function wallWarning(type, sellK) {
+  if (!gexReady()) return null;
+  if (type === 'bps' && gexData.put_wall != null && sellK > gexData.put_wall)
+    return 'short ' + sellK + ' put is inside the Put Wall (' + fmtNum(gexData.put_wall, 0) + ')';
+  if (type === 'bcs' && gexData.call_wall != null && sellK < gexData.call_wall)
+    return 'short ' + sellK + ' call is inside the Call Wall (' + fmtNum(gexData.call_wall, 0) + ')';
+  return null;
+}
+
+function gexStat(label, value, sub, cls) {
+  return '<div class="gex-stat' + (cls ? ' ' + cls : '') + '"><div class="gl">' + label + '</div><div class="gv">' + value + '</div>'
+    + (sub ? '<div class="gs">' + sub + '</div>' : '') + '</div>';
+}
+
+function renderGex() {
+  const el = $('gexContent');
+  if (!gexData) {
+    el.innerHTML = '<span style="color:#484f58">No GEX data yet — the GEX service (gex-fetcher) is not running on the server.</span>';
+    return;
+  }
+  const g = gexData;
+  const updMs = Date.parse(g.fetched_at);
+  const age = Date.now() - updMs;
+  const notes = [];
+  if (usMarketOpenNow() && age > GEX_STALE_MS)
+    notes.push('<div class="gex-note warn">⚠ No GEX update for ' + fmtAge(age) + ' — the GEX service may be down.</div>');
+  if (!g.ready) {
+    el.innerHTML = '<div class="gex-note">Reading open interest: ' + Math.round((g.coverage || 0) * 100) + '% of '
+      + fmtNum(g.contracts || 0, 0) + ' contracts. Levels appear once the whole chain is read.</div>' + notes.join('');
+    return;
+  }
+  const spot = gexSpot();
+  const neg = g.net_gex < 0;
+  if (g.oi_fresh != null && g.oi_fresh < 0.9)
+    notes.push('<div class="gex-note warn">⚠ Only ' + Math.round(g.oi_fresh * 100) + '% of the chain has open interest from ' + fmtShortDate(g.oi_session) + ' so far — the rest is older.</div>');
+  let h = '<div class="gex-stats">';
+  h += gexStat('Regime', neg ? 'Negative gamma' : 'Positive gamma', 'net ' + fmtUsdM(g.net_gex) + ' per 1%', neg ? 'neg' : 'pos');
+  h += gexStat('Gamma Flip', g.flip != null ? fmtNum(g.flip, 0) : 'none', g.flip != null ? fmtPctFrom(g.flip, spot) + ' from spot' : 'no crossing within ±10%');
+  h += gexStat('Call Wall', g.call_wall != null ? fmtNum(g.call_wall, 0) : '-', g.call_wall != null ? fmtPctFrom(g.call_wall, spot) + ' from spot' : '');
+  h += gexStat('Put Wall', g.put_wall != null ? fmtNum(g.put_wall, 0) : '-', g.put_wall != null ? fmtPctFrom(g.put_wall, spot) + ' from spot' : '');
+  h += gexStat('Open interest', fmtShortDate(g.oi_session), fmtNum(g.contracts, 0) + ' contracts · ' + g.days + ' days');
+  h += gexStat('Updated', fmtClock(updMs), g.walls_held ? 'walls held since the open' : 'walls follow price until the open');
+  h += '</div>';
+  h += '<div class="gex-chart-wrap">' + gexChartSvg(g, spot) + '</div>';
+  h += '<div class="gex-legend">'
+    + '<span><span class="sw" style="background:#3fb950"></span>Call gamma per strike (left scale)</span>'
+    + '<span><span class="sw" style="background:#f85149"></span>Put gamma per strike (left scale)</span>'
+    + '<span><span class="sw" style="background:#e6edf3"></span>Net GEX if SPX were at that price (right scale)</span>'
+    + '<span><span class="sw" style="background:#58a6ff"></span>Spot</span>'
+    + '<span><span class="sw" style="background:#d29922"></span>Gamma Flip</span>'
+    + '<span><span class="sw" style="background:#a371f7"></span>Walls</span></div>';
+  h += '<div class="gex-note">Above the flip dealers buy dips and sell rallies, which calms the market; below it they trade with the move, so swings get bigger. '
+    + 'Walls are the strikes with the most call and put gamma — keep short strikes outside them.</div>';
+  el.innerHTML = h + notes.join('');
+}
+
+// Bars: call (up) and put (down) gamma per strike near spot. Line: net GEX recomputed as
+// if SPX traded at each price — where it crosses zero is the Gamma Flip. Each series has
+// its own symmetric scale around the shared zero line. One strike near expiry can dwarf
+// all others (0DTE at the money); then the scale follows the runner-up and that bar is cut
+// off with a marker, so the rest stay readable.
+function gexChartSvg(g, spot) {
+  const W = 1000, H = 250, L = 64, R = 64, T = 34, B = 26;
+  const strikes = g.strikes || [], prof = g.profile || [];
+  if (!strikes.length) return '';
+  let lo = strikes[0].k, hi = strikes[strikes.length - 1].k;
+  for (const v of [g.flip, spot]) {            // keep the flip and spot in view
+    if (v != null && prof.length && v >= prof[0].s && v <= prof[prof.length - 1].s) { lo = Math.min(lo, v); hi = Math.max(hi, v); }
+  }
+  lo -= 10; hi += 10;
+  const x = v => L + (v - lo) / (hi - lo) * (W - L - R);
+  const y0 = T + (H - T - B) / 2, half = (H - T - B) / 2;
+  const sizes = strikes.map(s => Math.max(Math.abs(s.call), Math.abs(s.put))).sort((a, b) => b - a);
+  const barMax = Math.max(1, sizes.length > 1 && sizes[0] > 2 * sizes[1] ? sizes[1] * 1.25 : sizes[0]);
+  const inView = prof.filter(p => p.s >= lo && p.s <= hi);
+  const profMax = Math.max(1, ...inView.map(p => Math.abs(p.g)));
+  let step = Infinity;
+  for (let i = 1; i < strikes.length; i++) step = Math.min(step, strikes[i].k - strikes[i - 1].k);
+  const bw = Math.max(1, (isFinite(step) ? x(lo + step) - x(lo) : 4) - 1);
+  let s = '<svg class="gex-chart" viewBox="0 0 ' + W + ' ' + H + '" role="img" aria-label="GEX by strike">';
+  // x ticks
+  const span = hi - lo, tick = span > 1200 ? 200 : span > 500 ? 100 : 50;
+  for (let v = Math.ceil(lo / tick) * tick; v <= hi; v += tick) {
+    s += '<line x1="' + x(v) + '" x2="' + x(v) + '" y1="' + T + '" y2="' + (H - B) + '" stroke="#161b22"/>';
+    s += '<text x="' + x(v) + '" y="' + (H - B + 14) + '" text-anchor="middle">' + fmtNum(v, 0) + '</text>';
+  }
+  s += '<line x1="' + L + '" x2="' + (W - R) + '" y1="' + y0 + '" y2="' + y0 + '" stroke="#30363d"/>';
+  // bars
+  for (const st of strikes) {
+    const cx = x(st.k) - bw / 2;
+    const ch = Math.min(Math.abs(st.call) / barMax, 1) * half, ph = Math.min(Math.abs(st.put) / barMax, 1) * half;
+    const cut = (Math.abs(st.call) > barMax ? '<path d="M' + (x(st.k) - 5) + ',' + (T - 1) + 'h10l-5,-6z" fill="#3fb950"/>' : '')
+      + (Math.abs(st.put) > barMax ? '<path d="M' + (x(st.k) - 5) + ',' + (H - B + 1) + 'h10l-5,6z" fill="#f85149"/>' : '');
+    s += '<g><title>' + fmtNum(st.k, 0) + '  calls ' + fmtUsdM(st.call) + '  puts ' + fmtUsdM(st.put) + '  net ' + fmtUsdM(st.call + st.put) + '</title>'
+      + '<rect x="' + cx.toFixed(1) + '" y="' + (y0 - ch).toFixed(1) + '" width="' + bw.toFixed(1) + '" height="' + ch.toFixed(1) + '" fill="#3fb950" fill-opacity="0.75"/>'
+      + '<rect x="' + cx.toFixed(1) + '" y="' + y0 + '" width="' + bw.toFixed(1) + '" height="' + ph.toFixed(1) + '" fill="#f85149" fill-opacity="0.75"/>' + cut + '</g>';
+  }
+  // profile
+  if (inView.length > 1) {
+    s += '<polyline fill="none" stroke="#e6edf3" stroke-width="1.6" points="'
+      + inView.map(p => x(p.s).toFixed(1) + ',' + (y0 - p.g / profMax * half).toFixed(1)).join(' ') + '"/>';
+  }
+  // scales: bars on the left, profile on the right
+  s += '<text x="' + (L - 6) + '" y="' + (T + 4) + '" text-anchor="end">' + fmtUsdM(barMax) + '</text>';
+  s += '<text x="' + (L - 6) + '" y="' + (H - B) + '" text-anchor="end">' + fmtUsdM(-barMax) + '</text>';
+  s += '<text x="' + (L - 6) + '" y="' + (y0 + 4) + '" text-anchor="end">0</text>';
+  s += '<text x="' + (W - R + 6) + '" y="' + (T + 4) + '" style="fill:#e6edf3">' + fmtUsdM(profMax) + '</text>';
+  s += '<text x="' + (W - R + 6) + '" y="' + (H - B) + '" style="fill:#e6edf3">' + fmtUsdM(-profMax) + '</text>';
+  s += '<text x="' + (W - R + 6) + '" y="' + (y0 + 4) + '" style="fill:#e6edf3">0</text>';
+  // level lines; walls labelled on the top row, spot and flip on the second
+  const vline = (v, color, dash, label, row, anchor) => {
+    if (v == null || v < lo || v > hi) return '';
+    const xv = x(v);
+    return '<line x1="' + xv + '" x2="' + xv + '" y1="' + T + '" y2="' + (H - B) + '" stroke="' + color + '" stroke-width="1.5"' + (dash ? ' stroke-dasharray="5,4"' : '') + '/>'
+      + '<text x="' + xv + '" y="' + (row === 1 ? T - 20 : T - 6) + '" text-anchor="' + anchor + '" style="fill:' + color + '">' + label + '</text>';
+  };
+  const close = g.flip != null && Math.abs(x(g.flip) - x(spot)) < 110;
+  s += vline(g.put_wall, '#a371f7', true, 'Put Wall ' + fmtNum(g.put_wall, 0), 1, 'end');
+  s += vline(g.call_wall, '#a371f7', true, 'Call Wall ' + fmtNum(g.call_wall, 0), 1, 'start');
+  s += vline(g.flip, '#d29922', true, 'Flip ' + fmtNum(g.flip, 0), 2, close ? (g.flip >= spot ? 'start' : 'end') : 'middle');
+  s += vline(spot, '#58a6ff', false, 'Spot ' + fmtNum(spot, 0), 2, close ? (g.flip >= spot ? 'end' : 'start') : 'middle');
+  return s + '</svg>';
 }
 
 // Index of the spread whose sell strike is closest to `target` (a price level).
@@ -1039,13 +1241,20 @@ function renderScanner(data) {
     if (bps[ai]) bps[ai].isWemLine = true;
     topBPS = bps.slice(Math.max(0, ai - SCANNER_ABOVE_WEM));
   } else { topBPS = bps.slice(0, 25); }
+  // GEX walls: mark the spread whose short strike sits on the wall.
+  if (gexReady()) {
+    bcs.forEach(r => { r.isWall = r.sellK === gexData.call_wall; });
+    bps.forEach(r => { r.isWall = r.sellK === gexData.put_wall; });
+  }
   // (Stale/market-closed warning is owned by updateFreshness, which ticks on a timer so
   // it keeps updating even when no new snapshots arrive.)
+  const key = wall => '<span class="scan-key"><span class="k" style="background:#d29922"></span>WEM edge'
+    + (gexReady() && wall != null ? '<span class="k" style="background:#a371f7"></span>GEX wall ' + fmtNum(wall, 0) : '') + '</span>';
   let h = '<div class="scanner-tables">';
-  h += '<div class="scanner-half"><h4 class="scanner-calls">Bear Call Spreads (BCS)</h4>';
+  h += '<div class="scanner-half"><h4 class="scanner-calls">Bear Call Spreads (BCS)' + key(gexData && gexData.call_wall) + '</h4>';
   h += '<div class="scan-scroll">' + renderScanTable(topBCS, 'bcs') + '</div>';
   h += '</div>';
-  h += '<div class="scanner-half"><h4 class="scanner-puts">Bull Put Spreads (BPS)</h4>';
+  h += '<div class="scanner-half"><h4 class="scanner-puts">Bull Put Spreads (BPS)' + key(gexData && gexData.put_wall) + '</h4>';
   h += '<div class="scan-scroll">' + renderScanTable(topBPS, 'bps') + '</div>';
   h += '</div></div>';
   el.innerHTML = h;
@@ -1063,7 +1272,9 @@ function renderScanTable(rows, type) {
              || (type==='bcs' && selectedBCS && selectedBCS.sellK===r.sellK);
     let cls = sel ? 'selected' : tgt ? 'target' : sec ? 'secondary' : '';
     if (r.isWemLine) cls += (cls ? ' ' : '') + 'wem-line';
-    h += '<tr class="'+cls+'" onclick="selectSpread(\''+type+'\','+r.sellK+',this)" data-type="'+type+'" data-sellk="'+r.sellK+'">';
+    if (r.isWall) cls += (cls ? ' ' : '') + 'wall-line';
+    const tip = r.isWall ? ' title="GEX ' + (type === 'bps' ? 'Put' : 'Call') + ' Wall"' : '';
+    h += '<tr class="'+cls+'"'+tip+' onclick="selectSpread(\''+type+'\','+r.sellK+',this)" data-type="'+type+'" data-sellk="'+r.sellK+'">';
     h += '<td>'+r.sellK+'</td><td>'+r.buyK+'</td>';
     h += '<td>$'+r.low.toFixed(2)+'</td>';
     h += '<td>$'+r.credit.toFixed(2)+'</td>';   // mid
@@ -1131,6 +1342,12 @@ function composeSummary() {
        + '  (\u2212' + fmtNum(d._wemLow,1) + ' / +' + fmtNum(d._wemHigh,1) + ' pts)\n';
   }
   t += pad('DTE:') + dte + '  |  Expiration: ' + expWday + ' ' + expLabel + '\n';
+  if (gexReady()) {
+    const g = gexData;
+    t += pad('GEX:') + (g.net_gex < 0 ? 'Negative' : 'Positive') + ' gamma (' + fmtUsdM(g.net_gex) + ')'
+       + '  |  Flip: ' + (g.flip != null ? fmtNum(g.flip, 0) : 'none') + '\n';
+    t += pad('Walls:') + 'Put ' + fmtNum(g.put_wall, 0) + ' / Call ' + fmtNum(g.call_wall, 0) + '\n';
+  }
   if (selectedBPS) {
     t += '\nBULL PUT SPREAD\n';
     if (bps) {
@@ -1140,6 +1357,8 @@ function composeSummary() {
       t += '  Credit (mid): $' + bps.credit.toFixed(2) + deltaTag(bps.credit - selectedBPS.entryCredit)
          + '  |  Max Loss: $' + bps.maxLoss.toFixed(2) + '\n';
       t += '  R/R: ' + bps.rr.toFixed(1) + ':1  |  Breakeven: ' + (bps.sellK - bps.credit).toFixed(2) + '\n';
+      const w = wallWarning('bps', bps.sellK);
+      if (w) t += '  \u26A0 ' + w + '\n';
     } else {
       t += '  ' + selectedBPS.sellK + '/' + selectedBPS.buyK + ' PUT \u2014 not in current chain\n';
     }
@@ -1153,6 +1372,8 @@ function composeSummary() {
       t += '  Credit (mid): $' + bcs.credit.toFixed(2) + deltaTag(bcs.credit - selectedBCS.entryCredit)
          + '  |  Max Loss: $' + bcs.maxLoss.toFixed(2) + '\n';
       t += '  R/R: ' + bcs.rr.toFixed(1) + ':1  |  Breakeven: ' + (bcs.sellK + bcs.credit).toFixed(2) + '\n';
+      const w = wallWarning('bcs', bcs.sellK);
+      if (w) t += '  \u26A0 ' + w + '\n';
     } else {
       t += '  ' + selectedBCS.sellK + '/' + selectedBCS.buyK + ' CALL \u2014 not in current chain\n';
     }
@@ -1191,7 +1412,7 @@ function escHtml(s) { return s.replace(/&/g,'&amp;').replace(/</g,'&lt;').replac
 // when the setup is shared. Recomputed on every renderSummary (i.e. every add/remove).
 function fmtTimestamp() {
   return new Date().toLocaleString('sv-SE', {
-    year: 'numeric', month: '2-digit', day: '2-digit',
+    timeZone: TZ, year: 'numeric', month: '2-digit', day: '2-digit',
     hour: '2-digit', minute: '2-digit', second: '2-digit', timeZoneName: 'short',
   });
 }
@@ -1208,6 +1429,20 @@ function copySummary(btn) {
 }
 
 // ── Helpers ──
+// Every clock time on the page is Swedish/Danish time (CET/CEST), 24-hour — the same
+// zone the event times use, whatever the viewer's computer is set to.
+const TZ = 'Europe/Stockholm';
+function fmtClock(t) {         // "16:33:29"
+  return new Date(t).toLocaleTimeString('en-GB', { timeZone: TZ, hour12: false });
+}
+function fmtDateTime(t) {      // "15 Dec, 16:33:29"
+  return new Date(t).toLocaleString('en-GB', { timeZone: TZ, hour12: false, day: 'numeric', month: 'short',
+    hour: '2-digit', minute: '2-digit', second: '2-digit' });
+}
+function fmtShortDate(d) {     // "2026-12-15" → "15 Dec"
+  if (!d) return '-';
+  return new Date(d + 'T12:00:00Z').toLocaleDateString('en-GB', { timeZone: 'UTC', day: 'numeric', month: 'short' });
+}
 function th(text, cls) { return '<th class="' + cls + '">' + text + '</th>'; }
 
 function td(val, extraCls, decimals, suffix) {

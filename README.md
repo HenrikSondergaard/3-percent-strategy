@@ -80,6 +80,18 @@ and the monthly expirations hold much of the open interest.
 - **Sign convention:** dealers are assumed long calls and short puts. Open interest
   doesn't show who sold, so treat GEX as an estimate.
 
+On the page:
+
+- **GEX card:** the regime, the flip and the walls with their distance from spot, call and
+  put gamma per strike (bars) and net GEX as if SPX traded at each price (line).
+- **Go/No-Go:** green when spot is at least 0.25% above the flip, yellow at or below it,
+  red when it is below both the flip and the Put Wall.
+- **Scanner:** the spread whose short strike sits on a wall is marked in purple.
+- **Trade Setup Summary:** shows the GEX levels and warns when a short strike is inside a
+  wall, that is between the wall and spot.
+
+All clock times on the page are Swedish time (CET/CEST), 24-hour.
+
 ## File structure
 
 ```
