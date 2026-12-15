@@ -1,0 +1,28 @@
+# systemd unit for the GEX service (gamma exposure -> live data).
+#
+# Install (same steps as ibkr-fetcher.service):
+#   sudo cp gex-fetcher.service /etc/systemd/system/
+#   # edit User=, WorkingDirectory=, ExecStart= and EnvironmentFile= paths below
+#   sudo systemctl daemon-reload
+#   sudo systemctl enable --now gex-fetcher
+#   journalctl -u gex-fetcher -f      # follow logs
+#
+# Runs alongside ibkr-fetcher and shares its env file and gateway, under its own API
+# client id. Stopping or restarting this service never touches the live option feed.
+
+[Unit]
+Description=SPX gamma exposure (GEX)
+After=network-online.target docker.service
+Wants=network-online.target
+
+[Service]
+Type=simple
+User=you
+WorkingDirectory=/home/you/3-percent-strategy
+EnvironmentFile=/home/you/3-percent-strategy/ibkr-fetcher.env
+ExecStart=/home/you/3-percent-strategy/venv/bin/python /home/you/3-percent-strategy/gex_service.py
+Restart=always
+RestartSec=10
+
+[Install]
+WantedBy=multi-user.target

@@ -9,6 +9,8 @@ Documents (read by index.html):
     expirations         -> { expirations: [...], fetched_at }
     vix                 -> { vix, vix_change_pct, fetched_at }
     chain-<YYYY-MM-DD>  -> { spot, expiration, ttm, fetched_at, rows: [...] }
+    gex                 -> { fetched_at, spot, ready, net_gex, flip, call_wall, put_wall,
+                             strikes: [...], profile: [...], ... } (gex_service.py)
 
 They live in PocketBase (collection `live`, one record per document) and, while we move
 off Firebase, in Firestore too. STORE_BACKENDS picks where to write, comma-separated:
@@ -285,6 +287,10 @@ def write_expirations(store: Store, expirations: list[str]):
 
 def write_vix(store: Store, vix: dict):
     store.put("vix", vix)
+
+
+def write_gex(store: Store, doc: dict):
+    store.put("gex", doc)
 
 
 def cleanup_stale(store: Store, keep: set[str]):

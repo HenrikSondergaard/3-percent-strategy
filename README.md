@@ -46,6 +46,40 @@ WEM Low  = Spot × (IV_put@Δ0.15  / 100) × √(DTE/252)   → Lower = Spot −
 IV is the option's model implied volatility (IBKR `modelGreeks.impliedVol`, stored
 as a percentage in the `iv` field).
 
+## GEX (Gamma Exposure)
+
+`gex_service.py` estimates how market makers' hedging will push SPX around, and
+writes the result as the live document `gex`. For each strike, in USD per 1% index move:
+
+```
+GEX = (call OI − put OI) × gamma × 100 × Spot² × 1%
+```
+
+| Level | Definition |
+|---|---|
+| **Net GEX** | Sum over all strikes. Positive: hedging dampens moves. Negative: it amplifies them |
+| **Gamma Flip** | The index level where net GEX turns from negative to positive |
+| **Call Wall** | Strike at or above spot with the most call GEX (resistance) |
+| **Put Wall** | Strike at or below spot with the most put GEX (support) |
+
+It covers every SPX/SPXW expiration within 45 days and every strike within ±15% of spot,
+not just the weekly chain shown on the page: GEX comes from the whole market's positions,
+and the monthly expirations hold much of the open interest.
+
+- **Open interest** updates once a day, so it's read once per session: from 08:00 ET the
+  service rotates ~80 market-data lines through the 10k+ contracts. If that's interrupted
+  it resumes from `gex_cache.json`, using only the ~6 lines the live feed leaves free.
+- **Gamma** is recomputed from each contract's IV every minute against the live index.
+  IV is the value read during the sweep, so a large volatility move later in the day makes
+  the levels less exact until the next morning.
+- **Walls** are set at the first update after the open and stand for the day, so you can see
+  when price breaks through one. They are placed the way Barchart does it.
+- **Compared with Barchart** (2026-12-14, after the close): same open interest, same walls
+  and the same negative regime. Its gamma flip was 8438 against about 7400 here; theirs
+  uses four expirations and an unpublished method, so expect the flip to differ.
+- **Sign convention:** dealers are assumed long calls and short puts. Open interest
+  doesn't show who sold, so treat GEX as an estimate.
+
 ## File structure
 
 ```
@@ -55,6 +89,10 @@ pocketbase/                 Container: pinned release, schema + access rules, we
 pb_admin.py                 Set up PocketBase, manage team accounts
 store.py                    Shared: canonical options schema + storage (PocketBase, Firestore)
 ibkr_to_firebase.py         PRIMARY server script: IBKR streaming -> Firestore
+gex_service.py              GEX server script: daily OI sweep + live levels
+gex.py                      GEX maths (pure functions)
+gex-fetcher.service         systemd unit for the GEX service
+test_gex.py                 GEX maths + sweep tests
 ibkr_probe.py               Pre-flight: confirm real-time data before deploying
 requirements-ibkr.txt       Deps for the IBKR scripts (ib_async, firebase-admin)
 docker-compose.yml          IB Gateway (headless) via gnzsnz/ib-gateway
@@ -184,6 +222,26 @@ Debug a single cycle without the loop:
 IGNORE_MARKET_HOURS=1 ./venv/bin/python ibkr_to_firebase.py --once
 ```
 
+#### The GEX service
+
+Runs next to the fetcher, with its own systemd unit and API client id but the same env
+file and gateway:
+
+```bash
+./venv/bin/pip install -r requirements-ibkr.txt
+# edit gex-fetcher.service: User= and the paths
+sudo cp gex-fetcher.service /etc/systemd/system/
+sudo systemctl daemon-reload
+sudo systemctl enable --now gex-fetcher
+```
+
+To sweep once and print the levels without writing anything (stop the service first,
+or give the dry run its own client id and cache):
+
+```bash
+GEX_CLIENT_ID=23 GEX_CACHE=/tmp/gex_cache.json ./venv/bin/python gex_service.py --dry-run
+```
+
 #### Weekly Sunday re-authentication
 
 IBKR invalidates the gateway's session token every **Sunday ~01:00 ET** (≈07:00
@@ -236,6 +294,7 @@ version has live data and the switch can be undone. `STORE_BACKENDS` overrides t
 
 ```bash
 python3 test_schema.py        # or: pytest test_schema.py
+./venv/bin/python test_gex.py # needs numpy (requirements-ibkr.txt)
 python3 test_store.py
 ```
 
