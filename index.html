@@ -206,19 +206,20 @@ footer {
 .scan-key { font-weight: 400; color: #8b949e; text-transform: none; letter-spacing: 0; margin-left: 8px; }
 .scan-key .k { display: inline-block; width: 10px; height: 10px; border-radius: 2px; vertical-align: -1px; margin: 0 3px 0 8px; }
 /* ── GEX card ── */
-.gex-stats { display: flex; flex-wrap: wrap; gap: 8px 28px; margin-bottom: 8px; }
-.gex-stat .gl { font-size: 10px; color: #8b949e; text-transform: uppercase; letter-spacing: 0.4px; }
-.gex-stat .gv { font-size: 15px; font-weight: 700; color: #e6edf3; font-family: 'SF Mono', 'Fira Code', monospace; }
-.gex-stat .gs { font-size: 11px; color: #8b949e; }
-.gex-stat.neg .gv { color: #f85149; }
-.gex-stat.pos .gv { color: #3fb950; }
+.gex-body { display: flex; flex-wrap: wrap; gap: 8px 28px; }
+.gex-levels { flex: 0 0 270px; }
+.gex-levels .wv small { font-size: 11px; font-weight: 400; color: #6e7681; margin-left: 6px; }
+.gex-levels .neg { color: #f85149; }
+.gex-levels .pos { color: #3fb950; }
+.gex-plot { flex: 1 1 300px; min-width: 0; }
+@media (max-width: 700px) { .gex-levels { flex-basis: 100%; } }
+.gex-chart { display: block; }
+.gex-chart text { font-size: 10px; fill: #6e7681; }
+.gex-legend { display: flex; flex-wrap: wrap; gap: 2px 14px; font-size: 10px; color: #6e7681; padding-left: 48px; }
+.gex-legend .sw { display: inline-block; width: 8px; height: 8px; border-radius: 2px; margin-right: 5px; }
+.gex-legend .ln { height: 2px; width: 12px; vertical-align: 3px; }
 .gex-note { font-size: 11px; color: #8b949e; margin-top: 4px; }
 .gex-note.warn { color: #d29922; }
-.gex-chart-wrap { overflow-x: auto; }
-.gex-chart { width: 100%; min-width: 760px; height: auto; display: block; }
-.gex-chart text { font-family: 'SF Mono', 'Fira Code', monospace; font-size: 10px; fill: #8b949e; }
-.gex-legend { display: flex; flex-wrap: wrap; gap: 4px 16px; font-size: 11px; color: #8b949e; margin-top: 4px; }
-.gex-legend .sw { display: inline-block; width: 12px; height: 3px; vertical-align: middle; margin-right: 5px; }
 .summary-block {
   background: #0d1117; border: 1px solid #30363d; border-radius: 6px;
   padding: 12px 16px; font-family: 'SF Mono', 'Fira Code', monospace;
@@ -1014,11 +1015,6 @@ function wallWarning(type, sellK) {
   return null;
 }
 
-function gexStat(label, value, sub, cls) {
-  return '<div class="gex-stat' + (cls ? ' ' + cls : '') + '"><div class="gl">' + label + '</div><div class="gv">' + value + '</div>'
-    + (sub ? '<div class="gs">' + sub + '</div>' : '') + '</div>';
-}
-
 function renderGex() {
   const el = $('gexContent');
   if (!gexData) {
@@ -1040,92 +1036,95 @@ function renderGex() {
   const neg = g.net_gex < 0;
   if (g.oi_fresh != null && g.oi_fresh < 0.9)
     notes.push('<div class="gex-note warn">⚠ Only ' + Math.round(g.oi_fresh * 100) + '% of the chain has open interest from ' + fmtShortDate(g.oi_session) + ' so far — the rest is older.</div>');
-  let h = '<div class="gex-stats">';
-  h += gexStat('Regime', neg ? 'Negative gamma' : 'Positive gamma', 'net ' + fmtUsdM(g.net_gex) + ' per 1%', neg ? 'neg' : 'pos');
-  h += gexStat('Gamma Flip', g.flip != null ? fmtNum(g.flip, 0) : 'none', g.flip != null ? fmtPctFrom(g.flip, spot) + ' from spot' : 'no crossing within ±10%');
-  h += gexStat('Call Wall', g.call_wall != null ? fmtNum(g.call_wall, 0) : '-', g.call_wall != null ? fmtPctFrom(g.call_wall, spot) + ' from spot' : '');
-  h += gexStat('Put Wall', g.put_wall != null ? fmtNum(g.put_wall, 0) : '-', g.put_wall != null ? fmtPctFrom(g.put_wall, spot) + ' from spot' : '');
-  h += gexStat('Open interest', fmtShortDate(g.oi_session), fmtNum(g.contracts, 0) + ' contracts · ' + g.days + ' days');
-  h += gexStat('Updated', fmtClock(updMs), g.walls_held ? 'walls held since the open' : 'walls follow price until the open');
-  h += '</div>';
-  h += '<div class="gex-chart-wrap">' + gexChartSvg(g, spot) + '</div>';
-  h += '<div class="gex-legend">'
-    + '<span><span class="sw" style="background:#3fb950"></span>Call gamma per strike (left scale)</span>'
-    + '<span><span class="sw" style="background:#f85149"></span>Put gamma per strike (left scale)</span>'
-    + '<span><span class="sw" style="background:#e6edf3"></span>Net GEX if SPX were at that price (right scale)</span>'
-    + '<span><span class="sw" style="background:#58a6ff"></span>Spot</span>'
-    + '<span><span class="sw" style="background:#d29922"></span>Gamma Flip</span>'
-    + '<span><span class="sw" style="background:#a371f7"></span>Walls</span></div>';
-  h += '<div class="gex-note">Above the flip dealers buy dips and sell rallies, which calms the market; below it they trade with the move, so swings get bigger. '
-    + 'Walls are the strikes with the most call and put gamma — keep short strikes outside them.</div>';
+  const level = v => v == null ? '-' : fmtNum(v, 0) + '<small>' + fmtPctFrom(v, spot) + '</small>';
+  let h = '<div class="gex-body"><div class="gex-levels">';
+  h += wemRow('Regime', '<span class="' + (neg ? 'neg">Negative' : 'pos">Positive') + ' gamma</span>',
+    neg ? 'Dealers trade with the move, so swings get bigger' : 'Dealers buy dips and sell rallies, which calms the market');
+  h += wemRow('Net GEX', fmtUsdM(g.net_gex) + '<small>per 1%</small>', 'What dealers must hedge when SPX moves 1%');
+  h += wemRow('Gamma Flip', g.flip != null ? level(g.flip) : 'none within ±10%', 'Above this level gamma is positive, below it negative');
+  h += wemRow('Call Wall', level(g.call_wall), 'Strike with the most call gamma: keep short calls above it');
+  h += wemRow('Put Wall', level(g.put_wall), 'Strike with the most put gamma: keep short puts below it');
+  h += wemRow('Open interest', fmtShortDate(g.oi_session), fmtNum(g.contracts, 0) + ' contracts expiring within ' + g.days + ' days');
+  h += wemRow('Updated', fmtClock(updMs), g.walls_held ? 'Walls are held from the open' : 'Walls follow price until the open');
+  h += '</div><div class="gex-plot"><div id="gexPlot" style="height:' + GEX_PLOT_H + 'px"></div><div class="gex-legend">'
+    + '<span><span class="sw" style="background:#2c7a3c"></span>Call gamma</span>'
+    + '<span><span class="sw" style="background:#a83c38"></span>Put gamma</span>'
+    + '<span><span class="sw ln" style="background:#c9d1d9"></span>Net GEX if SPX were at that price (right scale)</span></div></div></div>';
   el.innerHTML = h + notes.join('');
+  drawGexPlot();
 }
 
+// The chart is drawn at its real pixel size, so text and height stay the same on any screen.
+const GEX_PLOT_H = 170;
+function drawGexPlot() {
+  const box = $('gexPlot');
+  if (box && gexReady()) box.innerHTML = gexChartSvg(gexData, gexSpot(), box.clientWidth, GEX_PLOT_H);
+}
+window.addEventListener('resize', drawGexPlot);
+
 // Bars: call (up) and put (down) gamma per strike near spot. Line: net GEX recomputed as
-// if SPX traded at each price — where it crosses zero is the Gamma Flip. Each series has
-// its own symmetric scale around the shared zero line. One strike near expiry can dwarf
-// all others (0DTE at the money); then the scale follows the runner-up and that bar is cut
-// off with a marker, so the rest stay readable.
-function gexChartSvg(g, spot) {
-  const W = 1000, H = 250, L = 64, R = 64, T = 34, B = 26;
+// if SPX traded at each price; where it crosses zero is the Gamma Flip. Each has its own
+// symmetric scale around the shared zero line. One strike near expiry can dwarf the others
+// (0DTE at the money): the scale then follows the runner-up and that bar is cut off with a
+// marker, so the rest stay readable.
+function gexChartSvg(g, spot, W, H) {
+  const L = 48, R = 48, T = 30, B = 18;
   const strikes = g.strikes || [], prof = g.profile || [];
-  if (!strikes.length) return '';
+  if (!strikes.length || W < 200) return '';
   let lo = strikes[0].k, hi = strikes[strikes.length - 1].k;
   for (const v of [g.flip, spot]) {            // keep the flip and spot in view
     if (v != null && prof.length && v >= prof[0].s && v <= prof[prof.length - 1].s) { lo = Math.min(lo, v); hi = Math.max(hi, v); }
   }
   lo -= 10; hi += 10;
   const x = v => L + (v - lo) / (hi - lo) * (W - L - R);
-  const y0 = T + (H - T - B) / 2, half = (H - T - B) / 2;
+  const half = (H - T - B) / 2, y0 = T + half, yB = H - B;
+  const n = v => v.toFixed(1);
+  const text = (tx, ty, str, anchor, color) => '<text x="' + n(tx) + '" y="' + n(ty) + '" text-anchor="' + anchor + '"'
+    + (color ? ' style="fill:' + color + '"' : '') + '>' + str + '</text>';
   const sizes = strikes.map(s => Math.max(Math.abs(s.call), Math.abs(s.put))).sort((a, b) => b - a);
   const barMax = Math.max(1, sizes.length > 1 && sizes[0] > 2 * sizes[1] ? sizes[1] * 1.25 : sizes[0]);
   const inView = prof.filter(p => p.s >= lo && p.s <= hi);
   const profMax = Math.max(1, ...inView.map(p => Math.abs(p.g)));
   let step = Infinity;
   for (let i = 1; i < strikes.length; i++) step = Math.min(step, strikes[i].k - strikes[i - 1].k);
-  const bw = Math.max(1, (isFinite(step) ? x(lo + step) - x(lo) : 4) - 1);
-  let s = '<svg class="gex-chart" viewBox="0 0 ' + W + ' ' + H + '" role="img" aria-label="GEX by strike">';
-  // x ticks
-  const span = hi - lo, tick = span > 1200 ? 200 : span > 500 ? 100 : 50;
+  const bw = Math.min(5, Math.max(1, (isFinite(step) ? x(lo + step) - x(lo) : 4) * 0.7));
+  let s = '<svg class="gex-chart" width="' + W + '" height="' + H + '" role="img" aria-label="GEX by strike">';
+  // price axis: as many round ticks as fit
+  const tick = [25, 50, 100, 200, 500].find(t => x(lo + t) - x(lo) >= 56) || 500;
   for (let v = Math.ceil(lo / tick) * tick; v <= hi; v += tick) {
-    s += '<line x1="' + x(v) + '" x2="' + x(v) + '" y1="' + T + '" y2="' + (H - B) + '" stroke="#161b22"/>';
-    s += '<text x="' + x(v) + '" y="' + (H - B + 14) + '" text-anchor="middle">' + fmtNum(v, 0) + '</text>';
+    s += '<line x1="' + n(x(v)) + '" x2="' + n(x(v)) + '" y1="' + T + '" y2="' + yB + '" stroke="#161b22"/>' + text(x(v), H - 5, fmtNum(v, 0), 'middle');
   }
   s += '<line x1="' + L + '" x2="' + (W - R) + '" y1="' + y0 + '" y2="' + y0 + '" stroke="#30363d"/>';
+  // level lines go behind the bars; walls are labelled on the top row, spot and flip below
+  const vline = (v, color, dash, label, row, other) => {
+    if (v == null || v < lo || v > hi) return '';
+    const gap = other == null ? Infinity : x(v) - x(other);     // step aside for a close neighbour
+    const anchor = Math.abs(gap) >= 90 ? 'middle' : gap < 0 ? 'end' : 'start';
+    return '<line x1="' + n(x(v)) + '" x2="' + n(x(v)) + '" y1="' + T + '" y2="' + yB + '" stroke="' + color + '"' + (dash ? ' stroke-dasharray="3,3"' : '') + '/>'
+      + text(x(v), row === 1 ? 10 : 23, label + ' ' + fmtNum(v, 0), anchor, color);
+  };
+  s += vline(g.put_wall, '#a371f7', true, 'Put Wall', 1, g.call_wall);
+  s += vline(g.call_wall, '#a371f7', true, 'Call Wall', 1, g.put_wall);
+  s += vline(g.flip, '#d29922', true, 'Flip', 2, spot);
+  s += vline(spot, '#58a6ff', false, 'Spot', 2, g.flip);
   // bars
   for (const st of strikes) {
-    const cx = x(st.k) - bw / 2;
-    const ch = Math.min(Math.abs(st.call) / barMax, 1) * half, ph = Math.min(Math.abs(st.put) / barMax, 1) * half;
-    const cut = (Math.abs(st.call) > barMax ? '<path d="M' + (x(st.k) - 5) + ',' + (T - 1) + 'h10l-5,-6z" fill="#3fb950"/>' : '')
-      + (Math.abs(st.put) > barMax ? '<path d="M' + (x(st.k) - 5) + ',' + (H - B + 1) + 'h10l-5,6z" fill="#f85149"/>' : '');
+    const c = x(st.k), call = Math.abs(st.call) / barMax, put = Math.abs(st.put) / barMax;
+    const ch = Math.min(call, 1) * half, ph = Math.min(put, 1) * half;
     s += '<g><title>' + fmtNum(st.k, 0) + '  calls ' + fmtUsdM(st.call) + '  puts ' + fmtUsdM(st.put) + '  net ' + fmtUsdM(st.call + st.put) + '</title>'
-      + '<rect x="' + cx.toFixed(1) + '" y="' + (y0 - ch).toFixed(1) + '" width="' + bw.toFixed(1) + '" height="' + ch.toFixed(1) + '" fill="#3fb950" fill-opacity="0.75"/>'
-      + '<rect x="' + cx.toFixed(1) + '" y="' + y0 + '" width="' + bw.toFixed(1) + '" height="' + ph.toFixed(1) + '" fill="#f85149" fill-opacity="0.75"/>' + cut + '</g>';
+      + '<rect x="' + n(c - bw / 2) + '" y="' + n(y0 - ch) + '" width="' + n(bw) + '" height="' + n(ch) + '" fill="#2c7a3c"/>'
+      + '<rect x="' + n(c - bw / 2) + '" y="' + y0 + '" width="' + n(bw) + '" height="' + n(ph) + '" fill="#a83c38"/>'
+      + (call > 1 ? '<path d="M' + n(c - 4) + ',' + T + 'h8l-4,-4z" fill="#2c7a3c"/>' : '')
+      + (put > 1 ? '<path d="M' + n(c - 4) + ',' + yB + 'h8l-4,4z" fill="#a83c38"/>' : '') + '</g>';
   }
-  // profile
   if (inView.length > 1) {
-    s += '<polyline fill="none" stroke="#e6edf3" stroke-width="1.6" points="'
-      + inView.map(p => x(p.s).toFixed(1) + ',' + (y0 - p.g / profMax * half).toFixed(1)).join(' ') + '"/>';
+    s += '<polyline fill="none" stroke="#c9d1d9" stroke-width="1.25" points="'
+      + inView.map(p => n(x(p.s)) + ',' + n(y0 - p.g / profMax * half)).join(' ') + '"/>';
   }
-  // scales: bars on the left, profile on the right
-  s += '<text x="' + (L - 6) + '" y="' + (T + 4) + '" text-anchor="end">' + fmtUsdM(barMax) + '</text>';
-  s += '<text x="' + (L - 6) + '" y="' + (H - B) + '" text-anchor="end">' + fmtUsdM(-barMax) + '</text>';
-  s += '<text x="' + (L - 6) + '" y="' + (y0 + 4) + '" text-anchor="end">0</text>';
-  s += '<text x="' + (W - R + 6) + '" y="' + (T + 4) + '" style="fill:#e6edf3">' + fmtUsdM(profMax) + '</text>';
-  s += '<text x="' + (W - R + 6) + '" y="' + (H - B) + '" style="fill:#e6edf3">' + fmtUsdM(-profMax) + '</text>';
-  s += '<text x="' + (W - R + 6) + '" y="' + (y0 + 4) + '" style="fill:#e6edf3">0</text>';
-  // level lines; walls labelled on the top row, spot and flip on the second
-  const vline = (v, color, dash, label, row, anchor) => {
-    if (v == null || v < lo || v > hi) return '';
-    const xv = x(v);
-    return '<line x1="' + xv + '" x2="' + xv + '" y1="' + T + '" y2="' + (H - B) + '" stroke="' + color + '" stroke-width="1.5"' + (dash ? ' stroke-dasharray="5,4"' : '') + '/>'
-      + '<text x="' + xv + '" y="' + (row === 1 ? T - 20 : T - 6) + '" text-anchor="' + anchor + '" style="fill:' + color + '">' + label + '</text>';
-  };
-  const close = g.flip != null && Math.abs(x(g.flip) - x(spot)) < 110;
-  s += vline(g.put_wall, '#a371f7', true, 'Put Wall ' + fmtNum(g.put_wall, 0), 1, 'end');
-  s += vline(g.call_wall, '#a371f7', true, 'Call Wall ' + fmtNum(g.call_wall, 0), 1, 'start');
-  s += vline(g.flip, '#d29922', true, 'Flip ' + fmtNum(g.flip, 0), 2, close ? (g.flip >= spot ? 'start' : 'end') : 'middle');
-  s += vline(spot, '#58a6ff', false, 'Spot ' + fmtNum(spot, 0), 2, close ? (g.flip >= spot ? 'end' : 'start') : 'middle');
+  // scales: bars on the left, net GEX on the right
+  for (const [v, y] of [[1, T + 4], [0, y0 + 4], [-1, yB]]) {
+    s += text(L - 6, y, v ? fmtUsdM(v * barMax) : '0', 'end') + text(W - R + 6, y, v ? fmtUsdM(v * profMax) : '0', 'start');
+  }
   return s + '</svg>';
 }
 
