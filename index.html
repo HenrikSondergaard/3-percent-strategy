@@ -200,11 +200,12 @@ footer {
 .scan-tbl tr.selected td { background: rgba(88,166,255,0.12); outline: 1px solid #58a6ff; }
 .scan-tbl tr.target td { background: rgba(63,185,80,0.08); }
 .scan-tbl tr.secondary td { background: rgba(88,166,255,0.06); }
-/* Not priced in the newest snapshot: last known price, with its age. The column has a fixed
-   width so the table doesn't move when an age appears. */
-.scan-tbl .age { width: 52px; min-width: 52px; }
+/* Age of each price, counting up every second. Fixed width so the table doesn't move. */
+.scan-tbl .age { width: 62px; min-width: 62px; }
+.scan-tbl td.age { color: #6e7681; }
+/* Not priced in the newest snapshot: the row shows the last known price. */
 .scan-tbl tr.old-price td { color: #8b949e; }
-.scan-tbl tr.old-price td.age { color: #d29922; }
+.scan-tbl tr td.age.late { color: #d29922; }
 /* WEM line — the WEM± band edge each table is anchored on */
 .scan-tbl tr.wem-line td { background: rgba(210,153,34,0.18); border-top: 1px solid #d29922; border-bottom: 1px solid #d29922; }
 /* GEX wall — the strike dealers' gamma is concentrated at (from the GEX card) */
@@ -1174,8 +1175,7 @@ const SCANNER_ABOVE_WEM = 5;
 // swapped out. Its last price is still worth showing for a while, so we remember each
 // spread as it was last priced, and show how old that price is. A spread is remembered
 // whole (both legs from the same snapshot): legs from different moments would give a
-// credit that never existed. Age is counted against the newest snapshot, so it means
-// "missing since"; a feed that has stopped altogether is updateFreshness's job.
+// credit that never existed. ageMs is counted against the newest snapshot (0 = in it).
 // The chain table and WEM use the raw snapshot, not this.
 const lastSpreads = new Map();          // "bps6705" -> { spread, at (ms), spot }
 const SCAN_KEEP_MS = 2 * 60 * 1000;     // older than this leaves the scanner
@@ -1197,9 +1197,6 @@ function rememberSpreads(data) {
     if (at - v.at > SCAN_KEEP_MS && !(picked && picked.sellK === v.spread.sellK)) lastSpreads.delete(k);
   }
 }
-
-// "8s", "1m 20s": how long ago a spread was last priced. '' when it is in the newest snapshot.
-function priceAge(spread) { return spread.ageMs > 0 ? fmtAge(spread.ageMs) : ''; }
 
 // Price one $10-wide credit spread from the strikes of a single snapshot. Returns null
 // unless BOTH legs have a two-sided market.
@@ -1295,12 +1292,23 @@ function renderScanner(data) {
   const scrolled = [...el.querySelectorAll('.scan-scroll')].map(b => [b.scrollLeft, b.scrollTop]);
   el.innerHTML = h;
   el.querySelectorAll('.scan-scroll').forEach((b, i) => { if (scrolled[i]) b.scrollTo(...scrolled[i]); });
+  updateAges();
 }
+
+// The Age column counts against the clock, so it also shows a feed that has stopped.
+function updateAges() {
+  document.querySelectorAll('.scan-tbl td.age').forEach(c => {
+    const age = Math.max(Date.now() - c.dataset.at, 0);
+    c.textContent = fmtAge(age);
+    c.classList.toggle('late', age >= FRESH_MS);
+  });
+}
+setInterval(updateAges, 1000);
 
 function renderScanTable(rows, type) {
   if (!rows.length) return '<div style="color:#484f58;font-size:11px">No spreads found</div>';
   let h = '<table class="scan-tbl"><tr>';
-  h += '<th>Sell</th><th>Buy</th><th>Low</th><th>Credit (Mid)</th><th>High</th><th>MaxLoss (Mid)</th><th>IV%</th><th>Δ</th><th class="age" title="Empty: priced in the newest update. Otherwise how long ago this spread was last priced.">Age</th>';
+  h += '<th>Sell</th><th>Buy</th><th>Low</th><th>Credit (Mid)</th><th>High</th><th>MaxLoss (Mid)</th><th>IV%</th><th>Δ</th><th class="age" title="How long ago this price was fetched. Grey row: missing from the newest update, showing its last known price.">Age</th>';
   h += '</tr>';
   rows.forEach((r, i) => {
     const tgt = r.credit >= 0.55 && r.credit <= 0.65;
@@ -1320,7 +1328,7 @@ function renderScanTable(rows, type) {
     h += '<td>$'+r.maxLoss.toFixed(2)+'</td>';
     h += '<td>'+(r.sellIV!=null?r.sellIV.toFixed(1)+'%':'-')+'</td>';
     h += '<td>'+(r.sellDelta!=null?r.sellDelta.toFixed(2):'-')+'</td>';
-    h += '<td class="age"' + (r.ageMs > 0 ? ' title="Last priced ' + fmtClock(r.pricedAt) + '"' : '') + '>' + priceAge(r) + '</td>';
+    h += '<td class="age" data-at="' + r.pricedAt + '" title="Priced ' + fmtClock(r.pricedAt) + '"></td>';
     h += '</tr>';
   });
   h += '</table>';
@@ -1356,7 +1364,7 @@ function deltaTag(diff) {
 function oldPriceNote(spread, spot) {
   if (!(spread.ageMs > 0)) return '';
   const old = spread.ageMs > OLD_PRICE_MS;
-  return '  ' + (old ? '\u26A0 OLD PRICE: ' : 'Price ') + priceAge(spread) + ' old, from ' + fmtClock(spread.pricedAt)
+  return '  ' + (old ? '\u26A0 OLD PRICE: ' : 'Price ') + fmtAge(spread.ageMs) + ' old, from ' + fmtClock(spread.pricedAt)
     + (old ? '. SPX was ' + fmtNum(spread.pricedSpot, 0) + ', now ' + fmtNum(spot, 0) + ' \u2014 check with your broker' : '') + '\n';
 }
 
