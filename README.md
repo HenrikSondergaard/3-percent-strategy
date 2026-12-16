@@ -225,9 +225,9 @@ sell: first every spread with a mid credit of about $0.35-0.90 on both sides, th
 stays priced until its 3x stop), then further OTM to ~`IBKR_DELTA_FLOOR` |delta|. Strikes
 nearer the money get what is left, so the chain table has a gap around spot. Strikes that
 have no line yet are placed by estimating their delta and credit from the ones that do.
-The page remembers the last price of every spread. One that is missing from an update stays
-in the scanner for 2 minutes with its age shown, and a selected one stays in the summary
-with the time of its last price.
+The page remembers the last price of every spread and shows its age, counting up. A spread
+missing from an update stays in the scanner for 2 minutes, greyed, and a selected one stays
+in the summary with the time of its last price.
 Data streams in continuously; it flushes a Firestore
 snapshot every `PUBLISH_INTERVAL` seconds (default 5 — the frontend gets it live via
 `onSnapshot`). Writing only during US index-options hours (09:30–16:15 ET) keeps this
