@@ -158,6 +158,7 @@ footer {
   font-size: 12px;
 }
 .wem-row .wl { color: #8b949e; }
+.wem-warn { font-size: 11px; color: #d29922; margin: 4px 0; text-transform: none; letter-spacing: 0; font-weight: 400; }
 .wem-row .wv { color: #e6edf3; font-weight: 600; font-family: 'SF Mono', 'Fira Code', monospace; }
 .wem-row .calc { color: #6e7681; font-weight: 400; }
 .wem-row .lead { color: #c9d1d9; }
@@ -199,6 +200,11 @@ footer {
 .scan-tbl tr.selected td { background: rgba(88,166,255,0.12); outline: 1px solid #58a6ff; }
 .scan-tbl tr.target td { background: rgba(63,185,80,0.08); }
 .scan-tbl tr.secondary td { background: rgba(88,166,255,0.06); }
+/* Not priced in the newest snapshot: last known price, with its age. The column has a fixed
+   width so the table doesn't move when an age appears. */
+.scan-tbl .age { width: 52px; min-width: 52px; }
+.scan-tbl tr.old-price td { color: #8b949e; }
+.scan-tbl tr.old-price td.age { color: #d29922; }
 /* WEM line — the WEM± band edge each table is anchored on */
 .scan-tbl tr.wem-line td { background: rgba(210,153,34,0.18); border-top: 1px solid #d29922; border-bottom: 1px solid #d29922; }
 /* GEX wall — the strike dealers' gamma is concentrated at (from the GEX card) */
@@ -643,7 +649,7 @@ function loadChain() {
   // KEPT across same-expiration live refreshes (renderStrategy no longer clears them).
   selectedBPS = null;
   selectedBCS = null;
-  lkgRows.clear();  // different chain → different strikes; don't carry stale rows over
+  lastSpreads.clear();  // different chain → don't carry its prices over
   goBtn.disabled = true;
   content.innerHTML = '<div class="loading"><div class="spinner"></div>Loading chain...</div>';
 
@@ -658,8 +664,7 @@ function loadChain() {
     }
     spotEl.textContent = data.spot ? fmtNum(data.spot, 2) : '--';
     currentChainData = data;
-    // Smooth the shifting strike band: scanner + summary read this stable union.
-    data._scanRows = mergeChainRows(data);
+    rememberSpreads(data);   // the scanner + summary read from this
     renderTable(data);
     renderStrategy(data);
     const dte = dteInclusive(exp);
@@ -894,6 +899,9 @@ function renderGoNoGo() {
 //   Low side  uses the IV of the PUT  whose delta is closest to -0.15
 //   WEM = Spot x (IV/100) x sqrt(DTE/252), applied separately to each side.
 const WEM_TARGET_DELTA = 0.15;
+// Further than this from the target and the strike's IV is not a usable stand-in: the feed
+// didn't reach the 0.15-delta strike, so the WEM bound built from it is only approximate.
+const WEM_DELTA_TOLERANCE = 0.02;
 
 function renderWEM(data) {
   const el = $('wemContent');
@@ -943,7 +951,14 @@ function renderWEM(data) {
     + '<span class="calc">' + fmtNum(spot, 2) + ' \u00D7 ' + fmtNum(ivLow, 1) + '% \u00D7 ' + sqrtTerm + ' =</span> '
     + '<span class="res">\u2212' + fmtNum(wemLow, 1) + ' pts (' + pct(wemLow) + ')</span>');
 
+  const off = [];
+  if (pDist > WEM_DELTA_TOLERANCE) off.push('WEM\u2212 (put ' + fmtNum(bestPut.strike, 0) + ', \u0394 ' + fmtNum(bestPut.put.delta, 3) + ')');
+  if (cDist > WEM_DELTA_TOLERANCE) off.push('WEM+ (call ' + fmtNum(bestCall.strike, 0) + ', \u0394 ' + fmtNum(bestCall.call.delta, 3) + ')');
+  const offText = off.length ? 'Approximate ' + off.join(' and ') + ': no strike near \u0394' + dLabel + ' in the feed' : '';
+  if (offText) h += '<div class="wem-warn">\u26A0 ' + offText + '.</div>';
+
   // Store WEM for scanner + summary
+  currentChainData._wemWarning = offText;
   currentChainData._wemHigh = wemHigh;
   currentChainData._wemLow = wemLow;
   currentChainData._wem = (wemHigh + wemLow) / 2;
@@ -1138,39 +1153,56 @@ function closestStrikeIdx(arr, target) {
   return best;
 }
 
+// The feed's strikes are 5 or 10 points apart near the WEM edges, so a nearest spread
+// further away than this means the scanner doesn't reach the edge: warn, don't mark it.
+const WEM_EDGE_MAX_GAP = 10;
+
+// Mark the spread on the WEM edge (index `ai`), or return a warning if none is close.
+function markWemEdge(arr, ai, target, name) {
+  if (!arr[ai]) return '';
+  if (Math.abs(arr[ai].sellK - target) <= WEM_EDGE_MAX_GAP) { arr[ai].isWemLine = true; return ''; }
+  return '<div class="wem-warn">\u26A0 ' + name + ' is at ' + fmtNum(target, 0) + ', but the closest spread in the feed sells '
+    + fmtNum(arr[ai].sellK, 0) + '.</div>';
+}
+
 // How many spreads to show toward ATM of the WEM± band edge in the scanner; the
 // rest of each table is everything further OTM — the region we actually sell.
 const SCANNER_ABOVE_WEM = 5;
 
-// ── Last-known-good chain cache ────────────────────────────────────────────────
-// The backend sends a fixed-size band of strikes (~85 rows) each flush, but the band's
-// edges shift every flush, so the extreme-OTM strikes on each side drop out and reappear
-// (entirely absent rows, not null legs) — and the call/put tails are anti-correlated.
-// Without smoothing, scanner rows flicker in/out every ~5s and the summary jumps. We
-// union recently-seen strikes, keeping each strike's most recent quotes, and only drop a
-// strike after it's been missing for ROW_TTL_MS (a few flushes). The scanner, click
-// handler, and live summary all read this merged set via buildSpread, so they stay stable;
-// the chain table + WEM keep using the raw fresh snapshot.
-const lkgRows = new Map();        // strike -> { row, seenAt (ms) }
-const ROW_TTL_MS = 16000;         // ~3 missed 5s flushes before a strike is dropped
+// ── Last known price of every spread ──────────────────────────────────────────
+// A snapshot can miss a spread: a leg without a bid or ask, or a strike the feed has
+// swapped out. Its last price is still worth showing for a while, so we remember each
+// spread as it was last priced, and show how old that price is. A spread is remembered
+// whole (both legs from the same snapshot): legs from different moments would give a
+// credit that never existed. Age is counted against the newest snapshot, so it means
+// "missing since"; a feed that has stopped altogether is updateFreshness's job.
+// The chain table and WEM use the raw snapshot, not this.
+const lastSpreads = new Map();          // "bps6705" -> { spread, at (ms), spot }
+const SCAN_KEEP_MS = 2 * 60 * 1000;     // older than this leaves the scanner
+const OLD_PRICE_MS = 30 * 1000;         // older than this is a warning, not a note
 
-function mergeChainRows(data) {
-  const now = Date.now();
-  if (data && data.rows) {
-    for (const r of data.rows) lkgRows.set(r.strike, { row: r, seenAt: now });
+function rememberSpreads(data) {
+  const at = Date.parse(data.fetched_at) || Date.now();
+  const byStrike = new Map((data.rows || []).map(r => [r.strike, r]));
+  for (const K of byStrike.keys()) {
+    for (const type of ['bps', 'bcs']) {
+      const spread = priceSpread(type, K, byStrike);
+      if (spread) lastSpreads.set(type + K, { spread, at, spot: data.spot });
+    }
   }
-  for (const [k, v] of lkgRows) { if (now - v.seenAt > ROW_TTL_MS) lkgRows.delete(k); }
-  return [...lkgRows.values()].map(v => v.row).sort((a, b) => a.strike - b.strike);
+  data._at = at;
+  // A selected spread is kept however old it gets: that is the one being followed.
+  for (const [k, v] of lastSpreads) {
+    const picked = v.spread.type === 'bps' ? selectedBPS : selectedBCS;
+    if (at - v.at > SCAN_KEEP_MS && !(picked && picked.sellK === v.spread.sellK)) lastSpreads.delete(k);
+  }
 }
 
-// Build one $10-wide credit spread for a given short strike from live chain data.
-// strict=true applies the scanner's discovery filters (OTM, not ITM, credit > $0.05).
-// strict=false (the summary) re-derives a spread you've ALREADY chosen, so it keeps
-// showing it even as the credit decays toward the profit target or the short is breached.
-// Returns null unless BOTH legs have a two-sided market (needed to price the spread).
-// Single source of truth for the scanner, the click handler, and the live summary so they
-// never disagree. Reads the merged last-known-good rows (_scanRows) so a strike missing
-// from the current flush doesn't make a spread vanish; falls back to raw rows pre-merge.
+// "8s", "1m 20s": how long ago a spread was last priced. '' when it is in the newest snapshot.
+function priceAge(spread) { return spread.ageMs > 0 ? fmtAge(spread.ageMs) : ''; }
+
+// Price one $10-wide credit spread from the strikes of a single snapshot. Returns null
+// unless BOTH legs have a two-sided market.
 //
 // What's "interesting" is the SPREAD's net price, not the individual legs. We quote it at
 // three fill points (we sell the short leg, buy the long leg):
@@ -1179,33 +1211,39 @@ function mergeChainRows(data) {
 //   mid  = short_mid − long_mid  (midpoint — the realistic limit price)
 // `credit` (and everything derived from it: maxLoss, R/R, breakeven, the target
 // highlight, entry credit, stop) is the MID — the headline number across the whole tool.
-function buildSpread(type, sellK, data, strict) {
-  if (!data) return null;
-  const rows = data._scanRows || data.rows;
-  if (!rows) return null;
+function priceSpread(type, sellK, byStrike) {
   const isPut = type === 'bps';
   const buyK = isPut ? sellK - 10 : sellK + 10;
-  const byStrike = {};
-  rows.forEach(r => { byStrike[r.strike] = r; });
-  const sRow = byStrike[sellK], bRow = byStrike[buyK];
+  const sRow = byStrike.get(sellK), bRow = byStrike.get(buyK);
   if (!sRow || !bRow) return null;
   const sell = isPut ? sRow.put : sRow.call;
   const buy  = isPut ? bRow.put : bRow.call;
   // Both legs need bid AND ask to price the spread's low/mid/high.
   if (!sell || !buy || sell.bid == null || sell.ask == null || buy.bid == null || buy.ask == null) return null;
-  if (strict) {
-    if (sell.itm) return null;
-    if (isPut ? !(sellK < data.spot) : !(sellK > data.spot)) return null;
-  }
   const sellMid = (sell.bid + sell.ask) / 2, buyMid = (buy.bid + buy.ask) / 2;
   const low  = sell.bid - buy.ask;
   const high = sell.ask - buy.bid;
   const mid  = sellMid - buyMid;
   const credit = mid;
-  if (strict && credit <= 0.05) return null;
   const maxLoss = Math.max(10 - credit, 0);
   return { type, sellK, buyK, credit, low, mid, high, maxLoss, rr: credit / Math.max(maxLoss, 0.01),
            sellIV: sell.iv, sellDelta: sell.delta, sellMid, buyMid };
+}
+
+// The last known price of a spread, with its age. Single source of truth for the scanner,
+// the click handler, and the live summary so they never disagree.
+// strict=true applies the scanner's discovery filters (OTM, recent, credit > $0.05).
+// strict=false (the summary) is for a spread you've ALREADY chosen, so it keeps showing it
+// even as the credit decays toward the profit target or the short is breached.
+function buildSpread(type, sellK, data, strict) {
+  const last = data && lastSpreads.get(type + sellK);
+  if (!last) return null;
+  const ageMs = Math.max((data._at || last.at) - last.at, 0);
+  if (strict) {
+    if (type === 'bps' ? !(sellK < data.spot) : !(sellK > data.spot)) return null;
+    if (last.spread.credit <= 0.05 || ageMs > SCAN_KEEP_MS) return null;
+  }
+  return { ...last.spread, ageMs, pricedAt: last.at, pricedSpot: last.spot };
 }
 
 function renderScanner(data) {
@@ -1213,13 +1251,10 @@ function renderScanner(data) {
   if (!data || !data.rows || data.rows.length < 2) {
     el.innerHTML = '<span style="color:#484f58">Not enough data</span>'; return;
   }
-  const strikes = (data._scanRows || data.rows).map(r => r.strike);
   const bps = [], bcs = [];
-  for (const K of strikes) {
-    const b = buildSpread('bps', K, data, true);
-    if (b) bps.push(b);
-    const c = buildSpread('bcs', K, data, true);
-    if (c) bcs.push(c);
+  for (const { spread } of lastSpreads.values()) {
+    const s = buildSpread(spread.type, spread.sellK, data, true);
+    if (s) (s.type === 'bps' ? bps : bcs).push(s);
   }
   // Sort by strike: BPS descending (closest to spot), BCS ascending (closest to spot)
   bps.sort((a,b) => b.sellK - a.sellK);
@@ -1229,15 +1264,15 @@ function renderScanner(data) {
   // selection begins. Keep up to SCANNER_ABOVE_WEM spreads toward ATM of it for
   // context, then everything further OTM. Arrays are sorted ATM-first, so the OTM
   // tail is everything after the WEM± index.
-  let topBCS, topBPS;
+  let topBCS, topBPS, warnBCS = '', warnBPS = '';
   if (data._wemUpper != null) {
     const ai = closestStrikeIdx(bcs, data._wemUpper);
-    if (bcs[ai]) bcs[ai].isWemLine = true;
+    warnBCS = markWemEdge(bcs, ai, data._wemUpper, 'WEM+');
     topBCS = bcs.slice(Math.max(0, ai - SCANNER_ABOVE_WEM));
   } else { topBCS = bcs.slice(0, 25); }
   if (data._wemLower != null) {
     const ai = closestStrikeIdx(bps, data._wemLower);
-    if (bps[ai]) bps[ai].isWemLine = true;
+    warnBPS = markWemEdge(bps, ai, data._wemLower, 'WEM\u2212');
     topBPS = bps.slice(Math.max(0, ai - SCANNER_ABOVE_WEM));
   } else { topBPS = bps.slice(0, 25); }
   // GEX walls: mark the spread whose short strike sits on the wall.
@@ -1251,18 +1286,21 @@ function renderScanner(data) {
     + (gexReady() && wall != null ? '<span class="k" style="background:#a371f7"></span>GEX wall ' + fmtNum(wall, 0) : '') + '</span>';
   let h = '<div class="scanner-tables">';
   h += '<div class="scanner-half"><h4 class="scanner-calls">Bear Call Spreads (BCS)' + key(gexData && gexData.call_wall) + '</h4>';
-  h += '<div class="scan-scroll">' + renderScanTable(topBCS, 'bcs') + '</div>';
+  h += warnBCS + '<div class="scan-scroll">' + renderScanTable(topBCS, 'bcs') + '</div>';
   h += '</div>';
   h += '<div class="scanner-half"><h4 class="scanner-puts">Bull Put Spreads (BPS)' + key(gexData && gexData.put_wall) + '</h4>';
-  h += '<div class="scan-scroll">' + renderScanTable(topBPS, 'bps') + '</div>';
+  h += warnBPS + '<div class="scan-scroll">' + renderScanTable(topBPS, 'bps') + '</div>';
   h += '</div></div>';
+  // Redrawn on every snapshot: keep each list where the reader has scrolled it.
+  const scrolled = [...el.querySelectorAll('.scan-scroll')].map(b => [b.scrollLeft, b.scrollTop]);
   el.innerHTML = h;
+  el.querySelectorAll('.scan-scroll').forEach((b, i) => { if (scrolled[i]) b.scrollTo(...scrolled[i]); });
 }
 
 function renderScanTable(rows, type) {
   if (!rows.length) return '<div style="color:#484f58;font-size:11px">No spreads found</div>';
   let h = '<table class="scan-tbl"><tr>';
-  h += '<th>Sell</th><th>Buy</th><th>Low</th><th>Credit (Mid)</th><th>High</th><th>MaxLoss (Mid)</th><th>IV%</th><th>Δ</th>';
+  h += '<th>Sell</th><th>Buy</th><th>Low</th><th>Credit (Mid)</th><th>High</th><th>MaxLoss (Mid)</th><th>IV%</th><th>Δ</th><th class="age" title="Empty: priced in the newest update. Otherwise how long ago this spread was last priced.">Age</th>';
   h += '</tr>';
   rows.forEach((r, i) => {
     const tgt = r.credit >= 0.55 && r.credit <= 0.65;
@@ -1273,6 +1311,7 @@ function renderScanTable(rows, type) {
     if (r.isWemLine) cls += (cls ? ' ' : '') + 'wem-line';
     if (r.isWall) cls += (cls ? ' ' : '') + 'wall-line';
     const tip = r.isWall ? ' title="GEX ' + (type === 'bps' ? 'Put' : 'Call') + ' Wall"' : '';
+    if (r.ageMs > 0) cls += (cls ? ' ' : '') + 'old-price';
     h += '<tr class="'+cls+'"'+tip+' onclick="selectSpread(\''+type+'\','+r.sellK+',this)" data-type="'+type+'" data-sellk="'+r.sellK+'">';
     h += '<td>'+r.sellK+'</td><td>'+r.buyK+'</td>';
     h += '<td>$'+r.low.toFixed(2)+'</td>';
@@ -1281,6 +1320,7 @@ function renderScanTable(rows, type) {
     h += '<td>$'+r.maxLoss.toFixed(2)+'</td>';
     h += '<td>'+(r.sellIV!=null?r.sellIV.toFixed(1)+'%':'-')+'</td>';
     h += '<td>'+(r.sellDelta!=null?r.sellDelta.toFixed(2):'-')+'</td>';
+    h += '<td class="age"' + (r.ageMs > 0 ? ' title="Last priced ' + fmtClock(r.pricedAt) + '"' : '') + '>' + priceAge(r) + '</td>';
     h += '</tr>';
   });
   h += '</table>';
@@ -1311,6 +1351,15 @@ function deltaTag(diff) {
   return '  (' + (diff < 0 ? '\u25bc' : '\u25b2') + ' $' + Math.abs(diff).toFixed(2) + ' since entry)';
 }
 
+// Summary line for a chosen spread that the newest snapshot has no price for. The spot then
+// and now tells how much the market has moved since that price.
+function oldPriceNote(spread, spot) {
+  if (!(spread.ageMs > 0)) return '';
+  const old = spread.ageMs > OLD_PRICE_MS;
+  return '  ' + (old ? '\u26A0 OLD PRICE: ' : 'Price ') + priceAge(spread) + ' old, from ' + fmtClock(spread.pricedAt)
+    + (old ? '. SPX was ' + fmtNum(spread.pricedSpot, 0) + ', now ' + fmtNum(spot, 0) + ' \u2014 check with your broker' : '') + '\n';
+}
+
 // Build the summary text from the CURRENT chain (live), for both display and copy.
 // Returns { ts, block } or null when nothing is selected. Re-derives the chosen legs
 // each call, so values track the market; the timestamp is the moment it was composed.
@@ -1339,6 +1388,7 @@ function composeSummary() {
   if (d._wemUpper && d._wemLower) {
     t += pad('WEM:') + fmtNum(d._wemLower,0) + ' / ' + fmtNum(d._wemUpper,0)
        + '  (\u2212' + fmtNum(d._wemLow,1) + ' / +' + fmtNum(d._wemHigh,1) + ' pts)\n';
+    if (d._wemWarning) t += '  \u26A0 ' + d._wemWarning + '\n';
   }
   t += pad('DTE:') + dte + '  |  Expiration: ' + expWday + ' ' + expLabel + '\n';
   if (gexReady()) {
@@ -1356,6 +1406,7 @@ function composeSummary() {
       t += '  Credit (mid): $' + bps.credit.toFixed(2) + deltaTag(bps.credit - selectedBPS.entryCredit)
          + '  |  Max Loss: $' + bps.maxLoss.toFixed(2) + '\n';
       t += '  R/R: ' + bps.rr.toFixed(1) + ':1  |  Breakeven: ' + (bps.sellK - bps.credit).toFixed(2) + '\n';
+      t += oldPriceNote(bps, d.spot);
       const w = wallWarning('bps', bps.sellK);
       if (w) t += '  \u26A0 ' + w + '\n';
     } else {
@@ -1371,6 +1422,7 @@ function composeSummary() {
       t += '  Credit (mid): $' + bcs.credit.toFixed(2) + deltaTag(bcs.credit - selectedBCS.entryCredit)
          + '  |  Max Loss: $' + bcs.maxLoss.toFixed(2) + '\n';
       t += '  R/R: ' + bcs.rr.toFixed(1) + ':1  |  Breakeven: ' + (bcs.sellK + bcs.credit).toFixed(2) + '\n';
+      t += oldPriceNote(bcs, d.spot);
       const w = wallWarning('bcs', bcs.sellK);
       if (w) t += '  \u26A0 ' + w + '\n';
     } else {
@@ -1382,6 +1434,7 @@ function composeSummary() {
     const entryTot = selectedBPS.entryCredit + selectedBCS.entryCredit;
     t += '\n----------------------------------------\n';
     t += pad('TOTAL CREDIT (mid):', 20) + '$' + totCredit.toFixed(2) + deltaTag(totCredit - entryTot) + '\n';
+    if (Math.max(bps.ageMs, bcs.ageMs) > OLD_PRICE_MS) t += '  \u26A0 Includes an old price, see above\n';
     t += pad('TOTAL MAX LOSS:', 20) + '$' + (bps.maxLoss + bcs.maxLoss).toFixed(2) + '\n';
     t += '\nPROFIT TARGET: Close at $0.10 per spread (GTC)\n';
     t += 'STOP LOSS: Close at 3x ENTRY credit\n';
