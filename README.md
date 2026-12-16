@@ -113,6 +113,7 @@ ibkr-fetcher.service        systemd unit for the fetcher
 ibkr-fetcher.env.example    Fetcher env template -> copy to ibkr-fetcher.env
 test_store.py               Storage tests
 test_schema.py              Schema/transform tests (IBKR output == Tradier output)
+test_strikes.py             Strike-choice tests (lines go to the $10-wide spreads we sell)
 tradier_to_firebase.py      FALLBACK server script: Tradier chains+Greeks -> Firestore
 requirements-tradier.txt    Deps for the Tradier fallback (requests, firebase-admin)
 fetch_calendar.py           Economic calendar -> data/calendar.json (GitHub Actions)
@@ -218,10 +219,16 @@ journalctl -u ibkr-fetcher -f
 
 The service connects once, holds a small set of streaming subscriptions (kept under
 the free 100 market-data-line limit via `IBKR_WEEKS` / `IBKR_BAND_POINTS` /
-`IBKR_MAX_LINES`). Strikes are chosen by **delta**, not by a symmetric point window:
-each OTM wing is walked out to ~`IBKR_DELTA_FLOOR` |delta|, so the put wing runs
-deeper than the call wing to match SPX vol skew and the Δ0.15 short strikes sit
-comfortably inside both sides. Data streams in continuously; it flushes a Firestore
+`IBKR_MAX_LINES`). Lines go to the strikes that form the **$10-wide spreads** we
+sell: first every spread with a mid credit of about $0.35-0.90 on both sides, then the
+Δ0.15 strikes WEM is built from and the way in to a credit of $2.00 (so a chosen spread
+stays priced until its 3x stop), then further OTM to ~`IBKR_DELTA_FLOOR` |delta|. Strikes
+nearer the money get what is left, so the chain table has a gap around spot. Strikes that
+have no line yet are placed by estimating their delta and credit from the ones that do.
+The page remembers the last price of every spread. One that is missing from an update stays
+in the scanner for 2 minutes with its age shown, and a selected one stays in the summary
+with the time of its last price.
+Data streams in continuously; it flushes a Firestore
 snapshot every `PUBLISH_INTERVAL` seconds (default 5 — the frontend gets it live via
 `onSnapshot`). Writing only during US index-options hours (09:30–16:15 ET) keeps this
 within the free Firestore tier (~14.6k writes/day < 20k); below ~3s enable Blaze. It
@@ -306,6 +313,7 @@ version has live data and the switch can be undone. `STORE_BACKENDS` overrides t
 
 ```bash
 python3 test_schema.py        # or: pytest test_schema.py
+python3 test_strikes.py
 ./venv/bin/python test_gex.py # needs numpy (requirements-ibkr.txt)
 python3 test_store.py
 ```

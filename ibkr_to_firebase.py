@@ -24,13 +24,10 @@ Configuration (environment variables):
     IBKR_SYMBOL        Underlying (default SPX)
     IBKR_EXCHANGE      Index exchange (default CBOE)
     IBKR_WEEKS         How many upcoming weekly expirations to cover (default 1)
-    IBKR_DELTA_FLOOR   Walk each OTM wing out to ~this |delta| (default 0.05) so there
-                       are selectable spreads well beyond the Δ0.15 shorts. The
-                       per-expiration MAX_LINES budget caps total strikes, so a low
-                       floor never overruns the line allowance — it just reaches as far
-                       OTM as the budget allows.
+    IBKR_DELTA_FLOOR   Once the spreads around the target credit are covered, spare lines
+                       go further OTM, out to ~this |delta| (default 0.05).
     IBKR_BAND_POINTS   Safety clamp on the strike half-window, in index points
-                       (default 300). Bounds the delta-driven walk; also the
+                       (default 600). Bounds the strike choice; also the
                        cold-start window before greeks have arrived.
     IBKR_MAX_LINES     Hard cap on simultaneous market-data lines (default 90)
     PUBLISH_INTERVAL   Seconds between Firestore flushes (default 5). Data streams in
@@ -46,7 +43,9 @@ import argparse
 import os
 import sys
 import time
+from bisect import bisect_left
 from datetime import date, datetime, timedelta
+from statistics import NormalDist, median
 from zoneinfo import ZoneInfo
 
 from store import (
@@ -82,12 +81,23 @@ IB_CLIENT_ID = int(os.environ.get("IB_CLIENT_ID", "7"))
 SYMBOL = os.environ.get("IBKR_SYMBOL", "SPX")
 EXCHANGE = os.environ.get("IBKR_EXCHANGE", "CBOE")
 WEEKS = int(os.environ.get("IBKR_WEEKS", "1"))
-BAND_POINTS = float(os.environ.get("IBKR_BAND_POINTS", "300"))
+BAND_POINTS = float(os.environ.get("IBKR_BAND_POINTS", "600"))
 MAX_LINES = int(os.environ.get("IBKR_MAX_LINES", "90"))
-# OTM |delta| each wing is walked out to. The delta-aware walk (select_strikes_by_delta)
-# replaces symmetric point selection so the put wing runs deeper than the call wing to
-# match SPX vol skew; BAND_POINTS is only the safety clamp around it.
+# How far OTM (|delta|) spare lines reach once the spreads we sell are covered.
 DELTA_FLOOR = float(os.environ.get("IBKR_DELTA_FLOOR", "0.05"))
+# The strategy sells $10-wide spreads, so lines go to the strikes that form them, starting
+# with the credits we look for (see select_strikes_by_credit). All credits are mid prices.
+SPREAD_WIDTH = 10
+TARGET_CREDIT = 0.60          # middle of the $0.55-0.65 the scanner highlights
+CORE_CREDIT = (0.35, 0.90)    # always covered on both sides, every 5 points
+STOP_CREDIT = 2.00            # a $0.65 spread is closed at 3x: keep it priced until then
+WEM_DELTA = 0.15              # the page builds WEM from the strikes nearest this delta
+# $10-wide credit / (10 x |delta|) at the target, before any spread has been priced. Below 1
+# for puts and near 1 for calls because of the skew; measured 0.65 and 0.95 on 2026-12-16.
+CREDIT_PER_DELTA = {"P": 0.70, "C": 0.95}
+# Keep the current strikes until the ideal window differs by more than this many, so small
+# spot moves don't cancel and re-request lines every cycle.
+HOLD_STRIKES = 3
 # Seconds between Firestore flushes. Data streams from IBKR continuously; this only sets
 # how often we write a snapshot (the frontend gets it live via onSnapshot). ~5s is
 # near-real-time and still fits the free Firestore tier — market-hours-only writes are
@@ -147,68 +157,125 @@ def target_expirations(available: set[str], today: date, weeks: int) -> list[str
 def select_strikes(strikes, spot: float, band: float, max_count: int) -> list[float]:
     """Strikes within ±band of spot, the `max_count` closest to spot, sorted asc.
 
-    Bootstrap / fallback selection. `select_strikes_by_delta` is the primary path
+    Bootstrap / fallback selection. `select_strikes_by_credit` is the primary path
     once greeks are flowing — this one only runs on a cold start (no delta data)."""
     in_band = [s for s in strikes if abs(s - spot) <= band]
     closest = sorted(in_band, key=lambda s: abs(s - spot))[:max_count]
     return sorted(closest)
 
 
-def _walk_wing(side_strikes, known: dict, floor: float, extend: int) -> list[float]:
-    """Strikes to keep on one OTM wing, given `side_strikes` ordered ATM -> deep OTM.
+def estimate_deltas(strikes, spot: float, known: dict) -> dict:
+    """{strike: |delta| of the OTM leg} for every strike, filling in the unmeasured ones.
 
-    Keep everything out to the measured edge, stopping early at the first strike whose
-    |delta| drops below `floor` (kept, for one strike of margin). If the wing reaches
-    the edge of what we've measured while still above the floor, tack on up to `extend`
-    further-OTM strikes so the next cycle measures them — this is how a wing grows
-    outward toward `floor`. `known` is {strike: |delta|} for measured strikes."""
-    measured = [i for i, s in enumerate(side_strikes) if s in known]
-    last_measured = measured[-1] if measured else -1
-    keep: list[float] = []
-    for i, s in enumerate(side_strikes):
-        if i <= last_measured:
-            keep.append(s)
-            d = known.get(s)
-            if d is not None and d < floor:
-                return keep           # bracketed the floor inside the measured range
+    Put and call deltas are one curve (|put delta| = 1 - call delta), and through the
+    inverse normal it is close to a straight line in strike. So interpolate between
+    measured strikes and extend the line past the outermost ones. `known` is
+    {strike: |delta|} for at least two measured strikes."""
+    nd = NormalDist()
+    ks = sorted(known)
+    zs = []
+    for k in ks:
+        call = known[k] if k >= spot else 1 - known[k]
+        zs.append(nd.inv_cdf(min(max(call, 1e-6), 1 - 1e-6)))
+    n = min(10, len(ks) - 1)                     # strikes the end slopes are taken over
+    slope_lo = min((zs[n] - zs[0]) / (ks[n] - ks[0]), 0)
+    slope_hi = min((zs[-1] - zs[-1 - n]) / (ks[-1] - ks[-1 - n]), 0)
+
+    out = {}
+    for s in strikes:
+        if s in known:
+            out[s] = known[s]
             continue
-        keep.extend(side_strikes[i:i + extend])   # past the edge, still rich — extend
-        break
-    return keep
-
-
-def select_strikes_by_delta(strikes, spot: float, otm_delta: dict, floor: float,
-                            max_count: int, band: float, extend: int = 10) -> list[float]:
-    """Skew-aware OTM strike window: walk each wing out to ~`floor` |delta|.
-
-    `select_strikes` picks the strikes closest to spot in POINTS, which over-covers
-    the call wing and under-covers the put wing because SPX puts carry higher IV (vol
-    skew): at equal point distance a put sits at a larger |delta| than a call. Here we
-    walk the live delta curve (`otm_delta`: {strike: |delta| of the OTM leg}) out to the
-    same delta on both wings instead, so the Δ0.15 short strikes sit comfortably inside
-    each side. Falls back to the point band on a cold start (no greeks yet). Clamped to
-    ±`band` and capped at `max_count`."""
-    in_band = sorted(s for s in strikes if abs(s - spot) <= band)
-    known = {s: otm_delta[s] for s in in_band if s in otm_delta}
-    if len(known) < 4:                         # too little curve to judge — bootstrap
-        return select_strikes(strikes, spot, band, max_count)
-
-    puts = [s for s in reversed(in_band) if s < spot]    # ATM -> low  (OTM puts)
-    calls = [s for s in in_band if s >= spot]            # ATM -> high (OTM calls)
-    keep = set(_walk_wing(puts, known, floor, extend))
-    keep |= set(_walk_wing(calls, known, floor, extend))
-    keep |= set(sorted(in_band, key=lambda s: abs(s - spot))[:3])   # always hold ATM
-
-    if len(keep) > max_count:
-        # Over budget: keep the strikes nearest the money in DELTA terms. Unmeasured
-        # extension strikes rank at the floor so a freshly grown wing isn't culled first.
-        keep = set(sorted(keep, key=lambda s: known.get(s, floor), reverse=True)[:max_count])
-    return sorted(keep)
+        if s < ks[0]:
+            z = zs[0] + slope_lo * (s - ks[0])
+        elif s > ks[-1]:
+            z = zs[-1] + slope_hi * (s - ks[-1])
+        else:
+            i = bisect_left(ks, s)
+            z = zs[i - 1] + (zs[i] - zs[i - 1]) * (s - ks[i - 1]) / (ks[i] - ks[i - 1])
+        out[s] = nd.cdf(z) if s >= spot else 1 - nd.cdf(z)
+    return out
 
 
 def otm_right(strike, spot) -> str:
     """The out-of-the-money side at this strike: put below spot, call above."""
     return "P" if strike < spot else "C"
+
+
+def estimate_credits(deltas: dict, spot: float, measured: dict) -> dict:
+    """{short strike: estimated mid credit of its $10-wide OTM spread}.
+
+    The credit of a narrow spread follows its delta closely, so scale the delta by the
+    ratio seen on each side in the measured spreads nearest the target credit. `measured`
+    is {short strike: mid credit}."""
+    ratio = {}
+    for side, default in CREDIT_PER_DELTA.items():
+        near = sorted((abs(c - TARGET_CREDIT), c / (SPREAD_WIDTH * deltas[k]))
+                      for k, c in measured.items()
+                      if c >= 0.2 and deltas.get(k) and otm_right(k, spot) == side)
+        ratio[side] = median(r for _, r in near[:8]) if near else default
+    return {k: SPREAD_WIDTH * d * ratio[otm_right(k, spot)] for k, d in deltas.items()}
+
+
+def select_strikes_by_credit(strikes, spot: float, otm_delta: dict, measured: dict,
+                             floor: float, max_count: int, band: float,
+                             held=()) -> list[float]:
+    """The strikes that give the most useful $10-wide spreads for `max_count` lines.
+
+    Spreads are added whole (both legs), in order of use: those around TARGET_CREDIT on
+    both sides, the strikes WEM needs, the way in to STOP_CREDIT, then further OTM down to
+    `floor` |delta|, and last the strikes near the money, which no spread we sell uses.
+    When lines are short, strikes on the 10-point grid go before the ones ending in 5.
+
+    `otm_delta` is {strike: |delta| of the OTM leg} and `measured` {short strike: credit},
+    both from the live quotes; the rest is estimated from them. Falls back to the strikes
+    nearest spot on a cold start. `held` is the strikes subscribed now; they are returned
+    unchanged while they still do the job, so lines aren't swapped on every tick."""
+    in_band = sorted(s for s in strikes if abs(s - spot) <= band)
+    known = {s: otm_delta[s] for s in in_band if s in otm_delta}
+    if len(known) < 4:                         # too little curve to judge — bootstrap
+        return select_strikes(strikes, spot, band, max_count)
+
+    delta = estimate_deltas(in_band, spot, known)
+    credit = estimate_credits(delta, spot, measured)
+    buy = {}                                   # short strike -> long strike, both OTM
+    for k in in_band:
+        b = k - SPREAD_WIDTH if k < spot else k + SPREAD_WIDTH
+        if b in credit:
+            buy[k] = b
+
+    lo, hi = CORE_CREDIT
+    tens = [k for k in buy if k % 10 == 0]
+    fives = [k for k in buy if k % 10 != 0]
+
+    def core(ks):
+        return sorted((k for k in ks if lo <= credit[k] <= hi),
+                      key=lambda k: abs(credit[k] - TARGET_CREDIT))
+
+    def inward(ks, limit):
+        return sorted((k for k in ks if hi < credit[k] <= limit), key=credit.get)
+
+    order = core(tens)
+    order += [k for k in inward(tens, float("inf")) if delta[k] <= WEM_DELTA + 0.02]
+    order += core(fives) + inward(tens, STOP_CREDIT) + inward(fives, STOP_CREDIT)
+    order += sorted((k for k in buy if credit[k] < lo and delta[k] >= floor),
+                    key=credit.get, reverse=True)
+    order += inward(buy, float("inf"))
+
+    keep = set(sorted(in_band, key=lambda s: abs(s - spot))[:3])   # always hold ATM
+    for k in order:
+        legs = {k, buy[k]} - keep
+        if len(keep) + len(legs) > max_count:
+            break
+        keep |= legs
+
+    held = set(held)
+    wanted = {leg for k in buy if abs(credit[k] - TARGET_CREDIT) <= 0.2
+              and {k, buy[k]} <= keep for leg in (k, buy[k])}
+    if (held and len(held) <= max_count and held <= set(in_band) and wanted <= held
+            and len(keep - held) <= HOLD_STRIKES):
+        return sorted(held)
+    return sorted(keep)
 
 
 def leg_from_ticker(ticker, spot, strike, is_call: bool) -> dict | None:
@@ -359,15 +426,33 @@ class Fetcher:
 
     def _otm_delta(self, exp: str, spot: float) -> dict:
         """{strike: |delta|} of the OTM leg for `exp`, from the live greeks. Drives the
-        skew-aware strike walk; empty on the first cycle (then selection bootstraps by
-        points)."""
+        strike choice; empty on the first cycle (then selection bootstraps by points). Where spot has moved past a strike and only the now-ITM leg is live, its
+        delta is converted, so the curve has no hole after a gap."""
         out = {}
         for (e, strike, right), t in self.subs.items():
-            if e != exp or right != otm_right(strike, spot):
+            if e != exp:
                 continue
             g = t.modelGreeks
             if g and g.delta is not None and g.delta == g.delta:
-                out[strike] = abs(g.delta)
+                if right == otm_right(strike, spot):
+                    out[strike] = abs(g.delta)
+                else:
+                    out.setdefault(strike, 1 - abs(g.delta))
+        return out
+
+    def _spread_credits(self, exp: str, spot: float) -> dict:
+        """{short strike: mid credit} of the $10-wide OTM spreads we hold both legs of."""
+        mids = {}
+        for (e, strike, right), t in self.subs.items():
+            if e == exp and right == otm_right(strike, spot):
+                bid, ask = _pos(t.bid), _pos(t.ask)
+                if bid is not None and ask:
+                    mids[strike] = (bid + ask) / 2
+        out = {}
+        for k, mid in mids.items():
+            b = k - SPREAD_WIDTH if k < spot else k + SPREAD_WIDTH
+            if b in mids:
+                out[k] = mid - mids[b]
         return out
 
     def ensure_subscriptions(self, spot: float):
@@ -389,17 +474,21 @@ class Fetcher:
             chain = self._chain_for(exp)
             if not chain:
                 continue
-            chosen = select_strikes_by_delta(
+            chosen = select_strikes_by_credit(
                 self._listed_strikes(exp, chain), spot, self._otm_delta(exp, spot),
-                DELTA_FLOOR, per_exp, BAND_POINTS,
+                self._spread_credits(exp, spot), DELTA_FLOOR, per_exp, BAND_POINTS,
+                held={k for e, k, _ in self.subs if e == exp},
             )
             # The 3 strikes nearest spot carry BOTH legs so put-call parity can price
-            # spot — OTM-only legs never share a strike, which parity needs.
-            anchors = set(sorted(chosen, key=lambda s: abs(s - spot))[:3])
+            # spot — OTM-only legs never share a strike, which parity needs. Current pairs
+            # get a 2-point head start so spot ticking over a midpoint doesn't swap them.
+            paired = {k for k in chosen
+                      if (exp, k, "C") in self.subs and (exp, k, "P") in self.subs}
+            anchors = set(sorted(
+                chosen, key=lambda s: abs(s - spot) - (2 if s in paired else 0))[:3])
             for k in chosen:
-                # Elsewhere only the OTM leg is useful (and where the 0.15 short strikes
-                # live): puts below spot, calls above. Skipping deep-ITM legs doubles
-                # strike coverage for the same number of market-data lines.
+                # Elsewhere only the OTM leg, the one we trade: puts below spot, calls above.
+                # Skipping deep-ITM legs doubles strike coverage for the same number of lines.
                 rights = ("C", "P") if k in anchors else (otm_right(k, spot),)
                 for right in rights:
                     desired[(exp, k, right)] = Option(
