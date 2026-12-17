@@ -72,8 +72,9 @@ and the monthly expirations hold much of the open interest.
 - **Gamma** is recomputed from each contract's IV every minute against the live index.
   IV is the value read during the sweep, so a large volatility move later in the day makes
   the levels less exact until the next morning.
-- **Walls** are set at the first update after the open and stand for the day, so you can see
-  when price breaks through one. They are placed the way Barchart does it.
+- **Walls** are set about a minute after the open, once the index shows today's price rather
+  than yesterday's close. They then stand for the day, so you can see when price breaks
+  through one. They are placed the way Barchart does it.
 - **Compared with Barchart** (2026-12-14, after the close): same open interest, same walls
   and the same negative regime. Its gamma flip was 8438 against about 7400 here; theirs
   uses four expirations and an unpublished method, so expect the flip to differ.

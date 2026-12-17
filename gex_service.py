@@ -63,6 +63,7 @@ CACHE = Path(os.environ.get("GEX_CACHE", Path(__file__).with_name("gex_cache.jso
 GREEKS_WAIT = 4      # seconds to wait for IV once OI has arrived
 READ_TIMEOUT = 10    # seconds before giving up on a contract for this attempt
 MAX_ATTEMPTS = 3
+OPEN_SETTLE = 60     # seconds after the open before the index price can set the day's walls
 CACHE_MAX_AGE = 5 * 86400   # seconds after a finished sweep that its data may be shown
 MIN_COVERAGE = 0.95  # publish levels only when this share of the chain has OI
 
@@ -107,18 +108,30 @@ def read_ticker(ticker, right: str) -> tuple[float | None, float | None]:
     return (oi if oi is not None and oi >= 0 else None), (iv or None)
 
 
-def hold_walls(doc: dict, held: dict | None, today: str, is_open: bool) -> dict | None:
+def open_price_known(now_ny: datetime, priced_at: float) -> bool:
+    """True once the index shows today's opening level; `priced_at` is when it last changed.
+
+    Right at the open the ticker still holds yesterday's close, and the first index values
+    count stocks that haven't traded yet at yesterday's price. A wall picked from either can
+    be on the wrong side of the real opening level.
+    """
+    opened = now_ny.replace(hour=9, minute=30, second=0, microsecond=0).timestamp()
+    return (market_open(now_ny) and priced_at >= opened
+            and now_ny.timestamp() >= opened + OPEN_SETTLE)
+
+
+def hold_walls(doc: dict, held: dict | None, today: str, can_lock: bool) -> dict | None:
     """Keep the walls where they were at the open, and return what to hold on to.
 
     A wall is always on its own side of spot when computed, so a live one would step aside
     the moment price reached it and "below the put wall" could never be seen. The walls
-    of the day's first update in market hours therefore stand until the next session.
+    of the day's first update with `can_lock` therefore stand until the next session.
     """
     if not doc["ready"]:
         return held
     if held and held["day"] == today:
         doc.update(call_wall=held["call_wall"], put_wall=held["put_wall"])
-    elif is_open:
+    elif can_lock:
         held = {"day": today, "call_wall": doc["call_wall"], "put_wall": doc["put_wall"]}
     doc["walls_held"] = bool(held and held["day"] == today)
     return held
@@ -333,6 +346,7 @@ def run(db, dry_run: bool = False):
     trading_days = {e for p in params for e in p.expirations}
     sweeper = Sweeper(ib, CACHE)
     published = 0.0
+    last_spot, priced_at = None, 0.0
     try:
         while True:
             ib.sleep(1)
@@ -340,6 +354,8 @@ def run(db, dry_run: bool = False):
             spot = safe_float(spx.last) or safe_float(spx.close)
             if not spot:
                 continue
+            if spot != last_spot:
+                last_spot, priced_at = spot, time.time()
             session = sweep_session(now_ny, trading_days)
             if not session and not sweeper.contracts and not sweeper.busy:
                 session = now_ny.strftime("%Y-%m-%d")     # first run ever: don't wait
@@ -355,7 +371,7 @@ def run(db, dry_run: bool = False):
                 doc = build_doc(sweeper.contracts.values(), bool(sweeper.completed), spot,
                                 published, sweeper.session)
                 walls = hold_walls(doc, sweeper.walls, now_ny.strftime("%Y-%m-%d"),
-                                   market_open(now_ny))
+                                   open_price_known(now_ny, priced_at))
                 if walls != sweeper.walls:
                     sweeper.walls = walls
                     sweeper.save()              # a restart must not move today's walls

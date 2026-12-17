@@ -94,6 +94,20 @@ def test_walls_are_held_from_the_open():
     assert svc.hold_walls(tomorrow, held, "2026-12-16", True)["put_wall"] == 6800
 
 
+def test_walls_wait_for_todays_index_price():
+    # 2026-12-16: at 09:30:00 the index still showed the previous close, 6893.46. It opened
+    # above 6900, but the put wall had already been picked below the old price.
+    def at(h, m, s=0, day=16):
+        return datetime(2026, 12, day, h, m, s, tzinfo=NY)
+    yesterday = at(16, 0, day=15).timestamp()
+    assert not svc.open_price_known(at(9, 30), yesterday)
+    assert not svc.open_price_known(at(9, 30, 5), at(9, 30, 4).timestamp())  # stocks still opening
+    assert svc.open_price_known(at(9, 31, 1), at(9, 31).timestamp())
+    assert not svc.open_price_known(at(9, 31, 1), yesterday)                 # no new price yet
+    assert svc.open_price_known(at(11, 0), at(10, 59, 58).timestamp())       # restarted mid-session
+    assert not svc.open_price_known(at(8, 30), at(8, 29).timestamp())
+
+
 def test_no_wall_without_gex_on_that_side():
     assert gex.compute([contract(7100, "C", 10)], 7000, NOW)["put_wall"] is None
 
